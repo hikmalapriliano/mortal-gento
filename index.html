@@ -15,6 +15,7 @@
   }
 }
 </script>
+<script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <style>
 :root {
   --bg: #07090f;
@@ -1787,42 +1788,42 @@ body.fight.touch-on .hud-bottom {
   </div>
 </div>
 
-<!-- WiFi LAN Multiplayer Lobby Modal -->
+<!-- Online P2P (WebRTC PeerJS) & WiFi LAN Multiplayer Lobby Modal -->
 <div id="lan-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="lan-title">
   <div class="modal-card lan-card">
-    <h2 id="lan-title">MULTIPLAYER WIFI LOKAL</h2>
-    <p class="modal-sub">Main 2 perangkat (PC/HP) di jaringan WiFi yang sama</p>
+    <h2 id="lan-title">MULTIPLAYER 2 PEMAIN</h2>
+    <p class="modal-sub">Main langsung via WebRTC (tanpa .bat) atau WiFi LAN</p>
 
     <div class="lan-box" id="lan-status-box" role="status" aria-live="polite">
       <div class="lan-box-head">
-        <span id="lan-status-title">MENGECEK SERVER WIFI...</span>
+        <span id="lan-status-title">ONLINE P2P (WEBRTC) SIAP</span>
         <button id="lan-refresh-btn" class="lan-mini-btn" type="button">Segarkan</button>
       </div>
-      <p class="lan-note" id="lan-status-msg">Menghubungkan ke server LAN lokal...</p>
+      <p class="lan-note" id="lan-status-msg">Buat room untuk dapat kode 4 digit, lalu bagikan link ke teman (bisa langsung dari github.io tanpa .bat).</p>
       <div class="lan-url-row" id="lan-url-row" style="display:none">
-        <span class="lan-url-code" id="lan-url-text">http://192.168.1.1:8000</span>
-        <button id="lan-copy-btn" class="lan-mini-btn" type="button">Salin URL</button>
+        <span class="lan-url-code" id="lan-url-text"></span>
+        <button id="lan-copy-btn" class="lan-mini-btn" type="button">Salin Link</button>
       </div>
     </div>
 
     <!-- Waiting Room Box (visible while Host waits for P2) -->
     <div class="lan-box" id="lan-waiting-box">
       <div class="lan-box-head">
-        <span>KODE ROOM WIFI ANDA</span>
+        <span id="lan-wait-label">KODE ROOM P2P ANDA</span>
         <span>HOST (P1)</span>
       </div>
       <div class="lan-room-code" id="lan-code-display">0000</div>
-      <p class="lan-note" id="lan-wait-msg">Buka alamat WiFi di atas dari HP/laptop teman, lalu klik Gabung atau masukkan kode ini.</p>
+      <p class="lan-note" id="lan-wait-msg">Bagikan kode atau salin link di atas ke HP/laptop teman, lalu klik Gabung.</p>
       <button id="lan-cancel-btn" class="menu-btn" type="button">Batalkan Room</button>
     </div>
 
-    <!-- Host + Join Controls (visible when LAN server is online and not waiting) -->
+    <!-- Host + Join Controls -->
     <div id="lan-lobby-controls" style="display:flex;flex-direction:column;gap:10px">
-      <button id="lan-create-btn" class="menu-primary-cta primary-btn" type="button">Buat Room WiFi (Host P1)</button>
+      <button id="lan-create-btn" class="menu-primary-cta primary-btn" type="button">Buat Room P2P (Host P1)</button>
 
-      <div class="lan-box">
+      <div class="lan-box" id="lan-rooms-box" style="display:none">
         <div class="lan-box-head">
-          <span>ROOM AKTIF DI WIFI INI</span>
+          <span>ROOM WIFI LOKAL AKTIF</span>
           <span id="lan-room-count">0 Room</span>
         </div>
         <div class="lan-rooms-list" id="lan-rooms-list">
@@ -1854,7 +1855,7 @@ body.fight.touch-on .hud-bottom {
     <div class="mode-group" role="group" aria-label="Mode Permainan">
       <button class="mode-btn" type="button" data-pvp="0" aria-pressed="true">1P vs CPU</button>
       <button class="mode-btn" type="button" data-pvp="1" aria-pressed="false">2P 1 Keyboard</button>
-      <button class="mode-btn" type="button" data-pvp="2" aria-pressed="false">WiFi LAN</button>
+      <button class="mode-btn" type="button" data-pvp="2" aria-pressed="false">Online / WiFi</button>
     </div>
 
     <div class="matchup-strip" aria-label="Pertarungan Aktif">
@@ -1900,7 +1901,7 @@ body.fight.touch-on .hud-bottom {
       <strong>Player 1:</strong> A/D gerak (tahan mundur = tangkis), W lompat, S jongkok. J pukul, K tendang, L Jurus Elemen, I Pamungkas (4 bar).<br>
       <strong>Player 2 (Mode 2P Lokal):</strong> Panah &larr;/&rarr;/&uarr;/&darr; gerak. Numpad 1 atau <strong>,</strong> (pukul), Numpad 2 atau <strong>.</strong> (tendang), Numpad 3 atau <strong>/</strong> (Jurus Elemen), Numpad 5 / <strong>Enter</strong> (Pamungkas).<br>
       <strong>Mobile / Layar Sentuh:</strong> D-Pad geser multi-sentuh di kiri + tombol cepat Dash, Hindar, Tangkis, serta tombol Pukul, Tendang, Uppercut, Jurus, EX, dan Pamungkas di kanan.<br>
-      <strong>Multiplayer WiFi Lokal:</strong> Jalankan <code>start-local.bat</code> di PC Host, klik mode <strong>WiFi LAN</strong> &rarr; <strong>Buat Room</strong>. Teman di WiFi yang sama cukup buka alamat IP WiFi (mis. <code>http://192.168.x.x:8000</code>) di HP/laptop lalu klik <strong>Gabung</strong>!<br>
+      <strong>Multiplayer Online P2P (tanpa .bat):</strong> Klik mode <strong>Online / WiFi</strong> &rarr; <strong>Buat Room P2P</strong> untuk dapat kode 4 digit &amp; link room. Teman cukup buka link atau masukkan kode di HP/laptop (bisa langsung dari GitHub Pages)!<br>
       <strong>Dash &amp; Parry:</strong> Ketuk cepat <strong>D,D / A,A</strong> (atau tombol Dash/Hindar di mobile) untuk Dash &amp; Dodge kebal sesaat. Tangkis tepat saat serangan masuk = <strong>PARRY SEMPURNA!</strong><br>
       <strong>Kombo:</strong> S,S,J (Uppercut), S,S,K (Slide), S,S,L (EX 1 Bar), W,W,J (Terjun Meteor), W,W,K (Tendangan Terbang), J&rarr;J&rarr;K, J&rarr;K&rarr;L.<br>
       <strong>Jeda:</strong> Esc / P &nbsp;|&nbsp; <strong>Kamera:</strong> C &nbsp;|&nbsp; <strong>Suara:</strong> M.

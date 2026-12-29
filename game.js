@@ -237,6 +237,8 @@ const lanWaitMsg = document.getElementById('lan-wait-msg');
 const lanCancelBtn = document.getElementById('lan-cancel-btn');
 const lanLobbyControls = document.getElementById('lan-lobby-controls');
 const lanCreateBtn = document.getElementById('lan-create-btn');
+const lanRoomsBox = document.getElementById('lan-rooms-box');
+const lanWaitLabel = document.getElementById('lan-wait-label');
 const lanRoomCount = document.getElementById('lan-room-count');
 const lanRoomsList = document.getElementById('lan-rooms-list');
 const lanJoinForm = document.getElementById('lan-join-form');
@@ -246,10 +248,14 @@ const lanJoinErr = document.getElementById('lan-join-err');
 const lanCloseBtn = document.getElementById('lan-close-btn');
 const lanPill = document.getElementById('lan-pill');
 
-// ===== Local WiFi LAN Multiplayer State (Host-Authoritative over WebSocket) =====
+// ===== Multiplayer State (WebRTC PeerJS P2P + optional Local WiFi WebSocket) =====
+const PEER_PREFIX = 'mortal-gento-kvs-';
 const net = {
   ws: null,
-  available: false,
+  peer: null,
+  conn: null,
+  transport: null,   // 'peer' | 'ws' | null
+  available: false,  // true when local lan-server.mjs is running
   role: null,        // 'host' (P1) | 'guest' (P2) | null
   roomCode: null,
   lanUrl: '',
@@ -267,6 +273,12 @@ const isLanHost = () => net.role === 'host';
 const isLanGuest = () => net.role === 'guest';
 const isLanActive = () => net.role === 'host' || net.role === 'guest';
 function netSend(obj) {
+  if (net.transport === 'peer') {
+    if (net.conn && net.conn.open) {
+      try { net.conn.send(obj); } catch {}
+    }
+    return;
+  }
   if (net.ws && net.ws.readyState === WebSocket.OPEN) {
     net.ws.send(JSON.stringify(obj));
   }
@@ -2699,7 +2711,7 @@ function renderLanRooms(rooms) {
     return `<div class="lan-room-item"><div><strong>ROOM ${r.code}</strong><span>Host: ${hostName} (Menunggu P2)</span></div><button class="primary-btn lan-mini-btn" type="button" data-join-code="${r.code}">Gabung</button></div>`;
   }).join('');
   lanRoomsList.querySelectorAll('[data-join-code]').forEach((b) => {
-    b.addEventListener('click', () => { audioInit(); sfx('click'); joinLanRoom(b.dataset.joinCode); });
+    b.addEventListener('click', () => { audioInit(); sfx('click'); joinLanRoom(b.dataset.joinCode, true); });
   });
 }
 
@@ -2727,11 +2739,186 @@ function ensureLanWs() {
   });
 }
 
+function makeShareRoomUrl(code) {
+  const base = `${location.origin}${location.pathname}`;
+  return `${base}?room=${code}`;
+}
+
+function destroyPeer() {
+  if (net.conn) {
+    try { net.conn.close(); } catch {}
+    net.conn = null;
+  }
+  if (net.peer) {
+    try { net.peer.destroy(); } catch {}
+    net.peer = null;
+  }
+  if (net.transport === 'peer') net.transport = null;
+}
+
+function bindPeerConn(conn, asHost) {
+  net.conn = conn;
+  net.transport = 'peer';
+  conn.on('data', (raw) => {
+    let msg = raw;
+    if (typeof raw === 'string') {
+      try { msg = JSON.parse(raw); } catch { return; }
+    }
+    if (!msg || typeof msg !== 'object') return;
+    if (asHost && msg.type === 'hello') {
+      const payload = { type: 'joined', code: net.roomCode, hostChar: selectedIds[0], guestChar: msg.charId || 'shura' };
+      netSend({ ...payload, role: 'guest' });
+      handleLanMessage({ ...payload, role: 'host' });
+      return;
+    }
+    handleLanMessage(msg);
+  });
+  conn.on('close', () => {
+    if (!isLanActive() && !lanWaitingBox.classList.contains('open')) return;
+    const reason = asHost ? 'Player 2 terputus.' : 'Host menutup room.';
+    resetLanState();
+    applyGameMode(false, false);
+    if (mode !== 'menu') returnToMenu();
+    openLanModal();
+    showLanJoinErr(reason);
+  });
+  conn.on('error', () => {
+    showLanJoinErr('Koneksi WebRTC bermasalah. Coba buat atau gabung room lagi.');
+  });
+}
+
+function ensurePeerLib() {
+  if (window.Peer) return Promise.resolve(window.Peer);
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+    s.onload = () => (window.Peer ? resolve(window.Peer) : reject(new Error('PeerJS tidak termuat')));
+    s.onerror = () => reject(new Error('Gagal memuat PeerJS dari CDN. Periksa koneksi internet.'));
+    document.head.appendChild(s);
+  });
+}
+
+async function createPeerRoom(attempt = 0) {
+  showLanJoinErr('');
+  destroyPeer();
+  lanCreateBtn.disabled = true;
+  lanStatusBox.className = 'lan-box';
+  lanStatusTitle.textContent = 'MEMBUAT ROOM WEBRTC...';
+  lanStatusMsg.textContent = 'Menghubungkan ke server signaling PeerJS...';
+  try {
+    const PeerCtor = await ensurePeerLib();
+    const code = String(1000 + Math.floor(Math.random() * 9000));
+    const peer = new PeerCtor(PEER_PREFIX + code, {
+      config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:global.stun.twilio.com:3478' }] },
+    });
+    net.peer = peer;
+    net.transport = 'peer';
+    net.roomCode = code;
+    net.role = 'host';
+    peer.on('open', () => {
+      lanCreateBtn.disabled = false;
+      const shareUrl = makeShareRoomUrl(code);
+      net.lanUrl = shareUrl;
+      lanStatusTitle.textContent = 'ROOM P2P AKTIF (WEBRTC)';
+      lanStatusMsg.textContent = 'Salin link room di bawah atau berikan kode 4 digit ke teman (bisa langsung dari github.io):';
+      lanUrlText.textContent = shareUrl;
+      lanUrlRow.style.display = 'flex';
+      lanWaitLabel.textContent = 'KODE ROOM P2P ANDA';
+      lanCodeDisplay.textContent = code;
+      lanWaitMsg.textContent = 'Menunggu Player 2 membuka link atau memasukkan kode ini...';
+      lanLobbyControls.style.display = 'none';
+      lanWaitingBox.classList.add('open');
+    });
+    peer.on('connection', (conn) => {
+      if (net.conn && net.conn.open) {
+        conn.on('open', () => conn.send({ type: 'err', message: `Room ${code} sudah penuh (2 pemain).` }));
+        setTimeout(() => conn.close(), 300);
+        return;
+      }
+      bindPeerConn(conn, true);
+    });
+    peer.on('error', (err) => {
+      lanCreateBtn.disabled = false;
+      if (err?.type === 'unavailable-id' && attempt < 4) {
+        createPeerRoom(attempt + 1);
+        return;
+      }
+      destroyPeer();
+      net.role = null;
+      net.roomCode = null;
+      lanStatusBox.className = 'lan-box err';
+      lanStatusTitle.textContent = 'GAGAL MEMBUAT ROOM P2P';
+      lanStatusMsg.textContent = `Error WebRTC: ${err?.message || err?.type || 'tidak diketahui'}.`;
+    });
+  } catch (err) {
+    lanCreateBtn.disabled = false;
+    lanStatusBox.className = 'lan-box err';
+    lanStatusTitle.textContent = 'TIDAK BISA MEMUAT WEBRTC';
+    lanStatusMsg.textContent = err.message || 'Gagal terhubung ke PeerJS.';
+  }
+}
+
+async function joinPeerRoom(code) {
+  showLanJoinErr('');
+  destroyPeer();
+  lanJoinBtn.disabled = true;
+  lanStatusBox.className = 'lan-box';
+  lanStatusTitle.textContent = 'MENGHUBUNGKAN KE ROOM...';
+  lanStatusMsg.textContent = `Mencari Room P2P ${code} melalui WebRTC...`;
+  try {
+    const PeerCtor = await ensurePeerLib();
+    const peer = new PeerCtor({
+      config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:global.stun.twilio.com:3478' }] },
+    });
+    net.peer = peer;
+    net.transport = 'peer';
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      lanJoinBtn.disabled = false;
+      destroyPeer();
+      showLanJoinErr(`Room ${code} tidak merespons. Pastikan Host masih menunggu.`);
+    }, 11000);
+
+    peer.on('open', () => {
+      const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
+      bindPeerConn(conn, false);
+      conn.on('open', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        lanJoinBtn.disabled = false;
+        net.role = 'guest';
+        net.roomCode = code;
+        conn.send({ type: 'hello', charId: selectedIds[1] });
+      });
+    });
+    peer.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      lanJoinBtn.disabled = false;
+      destroyPeer();
+      showLanJoinErr(
+        err?.type === 'peer-unavailable'
+          ? `Room ${code} tidak ditemukan. Periksa kembali kode 4 digit dari Host.`
+          : `Gagal bergabung: ${err?.message || err?.type || 'error koneksi'}.`
+      );
+    });
+  } catch (err) {
+    lanJoinBtn.disabled = false;
+    showLanJoinErr(err.message || 'Gagal memuat PeerJS.');
+  }
+}
+
 async function probeLanServer() {
   lanStatusBox.className = 'lan-box';
-  lanStatusTitle.textContent = 'MENGECEK SERVER WIFI...';
-  lanStatusMsg.textContent = 'Mendeteksi alamat WiFi lokal...';
-  lanUrlRow.style.display = 'none';
+  lanStatusTitle.textContent = 'ONLINE P2P (WEBRTC) SIAP';
+  lanStatusMsg.textContent = 'Buat room untuk dapat kode 4 digit, lalu bagikan link ke teman (langsung jalan tanpa .bat).';
+  lanUrlRow.style.display = lanWaitingBox.classList.contains('open') ? 'flex' : 'none';
+  lanLobbyControls.style.display = lanWaitingBox.classList.contains('open') ? 'none' : 'flex';
+  lanRoomsBox.style.display = 'none';
   showLanJoinErr('');
   try {
     const res = await fetch('/api/lan-info', { cache: 'no-store' });
@@ -2739,22 +2926,13 @@ async function probeLanServer() {
     const data = await res.json();
     if (!data.lanServer) throw new Error('not-lan-server');
     net.available = true;
-    net.lanUrl = data.ips && data.ips.length ? `http://${data.ips[0]}:${data.port}` : location.origin;
-    lanStatusTitle.textContent = 'SERVER WIFI LOKAL SIAP';
-    lanStatusMsg.textContent = 'Buka alamat di bawah ini di browser HP/laptop teman (harus di WiFi yang sama):';
-    lanUrlText.textContent = net.lanUrl;
-    lanUrlRow.style.display = 'flex';
-    lanLobbyControls.style.display = lanWaitingBox.classList.contains('open') ? 'none' : 'flex';
-    renderLanRooms(data.rooms || []);
+    const rooms = data.rooms || [];
+    lanRoomsBox.style.display = rooms.length ? 'flex' : 'none';
+    renderLanRooms(rooms);
     ensureLanWs();
   } catch {
     net.available = false;
-    lanStatusBox.className = 'lan-box err';
-    lanStatusTitle.textContent = 'SERVER WIFI LOKAL BELUM AKTIF';
-    lanStatusMsg.textContent = 'Mode WiFi LAN butuh server lokal Node.js. Jalankan start-local.bat (atau node scripts/lan-server.mjs) di PC Host, lalu buka alamat WiFi dari perangkat lain.';
-    lanUrlRow.style.display = 'none';
-    lanLobbyControls.style.display = 'none';
-    lanWaitingBox.classList.remove('open');
+    lanRoomsBox.style.display = 'none';
   }
 }
 
@@ -2765,7 +2943,8 @@ function openLanModal() {
 
 function closeLanModal() {
   if (lanWaitingBox.classList.contains('open')) {
-    netSend({ type: 'leave' });
+    if (net.transport === 'peer') destroyPeer();
+    else netSend({ type: 'leave' });
     lanWaitingBox.classList.remove('open');
     net.roomCode = null;
     net.role = null;
@@ -2774,20 +2953,26 @@ function closeLanModal() {
   if (!isLanActive()) applyGameMode(is2P, false);
 }
 
-function joinLanRoom(code) {
+function joinLanRoom(code, forceWs = false) {
   const clean = String(code || '').replace(/\D/g, '').slice(0, 4);
   if (clean.length !== 4) {
     showLanJoinErr('Masukkan 4 digit kode room yang benar.');
     return;
   }
   showLanJoinErr('');
-  ensureLanWs();
-  const sendJoin = () => netSend({ type: 'join', code: clean, charId: selectedIds[1] });
-  if (net.ws && net.ws.readyState === WebSocket.OPEN) sendJoin();
-  else if (net.ws) net.ws.addEventListener('open', sendJoin, { once: true });
+  if (forceWs && net.available) {
+    net.transport = 'ws';
+    ensureLanWs();
+    const sendJoin = () => netSend({ type: 'join', code: clean, charId: selectedIds[1] });
+    if (net.ws && net.ws.readyState === WebSocket.OPEN) sendJoin();
+    else if (net.ws) net.ws.addEventListener('open', sendJoin, { once: true });
+    return;
+  }
+  joinPeerRoom(clean);
 }
 
 function resetLanState() {
+  destroyPeer();
   net.role = null;
   net.roomCode = null;
   net.guestReady = false;
@@ -2795,12 +2980,14 @@ function resetLanState() {
   net.remoteGuard = false;
   net.interp = null;
   net.guestSky = null;
+  lanCreateBtn.disabled = false;
+  lanJoinBtn.disabled = false;
   lanWaitingBox.classList.remove('open');
-  lanLobbyControls.style.display = net.available ? 'flex' : 'none';
+  lanLobbyControls.style.display = 'flex';
 }
 
 function disconnectLan(notify = true) {
-  if (notify && net.ws && net.ws.readyState === WebSocket.OPEN) netSend({ type: 'leave' });
+  if (notify && net.transport === 'ws' && net.ws && net.ws.readyState === WebSocket.OPEN) netSend({ type: 'leave' });
   resetLanState();
   applyGameMode(false, false);
 }
@@ -2891,22 +3078,19 @@ lanCopyBtn.addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(txt);
     lanCopyBtn.textContent = 'Tersalin!';
-    setTimeout(() => { lanCopyBtn.textContent = 'Salin URL'; }, 1600);
+    setTimeout(() => { lanCopyBtn.textContent = 'Salin Link'; }, 1600);
   } catch {
     lanCopyBtn.textContent = 'Pilih manual';
-    setTimeout(() => { lanCopyBtn.textContent = 'Salin URL'; }, 1600);
+    setTimeout(() => { lanCopyBtn.textContent = 'Salin Link'; }, 1600);
   }
 });
 lanCreateBtn.addEventListener('click', () => {
   audioInit(); sfx('click'); showLanJoinErr('');
-  ensureLanWs();
-  const sendCreate = () => netSend({ type: 'create', charId: selectedIds[0] });
-  if (net.ws && net.ws.readyState === WebSocket.OPEN) sendCreate();
-  else if (net.ws) net.ws.addEventListener('open', sendCreate, { once: true });
+  createPeerRoom(0);
 });
 lanCancelBtn.addEventListener('click', () => {
   audioInit(); sfx('click');
-  netSend({ type: 'leave' });
+  if (net.transport === 'ws') netSend({ type: 'leave' });
   resetLanState();
   probeLanServer();
 });
@@ -3327,6 +3511,12 @@ loadInitialAssets()
     bolt = 90;
     overlay.classList.add('hidden');
     requestAnimationFrame(loop);
+    // Auto-open multiplayer modal with code pre-filled when opened via ?room=1234 share link
+    const roomParam = new URLSearchParams(location.search).get('room');
+    if (roomParam && /^\d{4}$/.test(roomParam)) {
+      lanCodeInput.value = roomParam;
+      openLanModal();
+    }
   })
   .catch((err) => {
     console.error('Gagal memuat aset 3D GLB:', err);
