@@ -15,7 +15,6 @@
   }
 }
 </script>
-<script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <style>
 :root {
   --bg: #07090f;
@@ -203,26 +202,193 @@ body.select #cam-btn { display: none; }
   pointer-events: none;
 }
 
-/* WiFi LAN Multiplayer Lobby Modal */
+/* Forged AAA Multiplayer Modal */
 .lan-card {
-  width: min(480px, 95vw);
-  text-align: left;
-  gap: 11px;
+  width: min(460px, 94vw);
+  padding: 22px 22px 18px;
+  text-align: center;
+  gap: 14px;
+  clip-path: polygon(14px 0, calc(100% - 14px) 0, 100% 14px, 100% calc(100% - 14px), calc(100% - 14px) 100%, 14px 100%, 0 calc(100% - 14px), 0 14px);
+  border: 1.5px solid var(--bronze);
+  background: linear-gradient(180deg, rgba(16, 21, 34, 0.98) 0%, rgba(8, 11, 18, 0.99) 100%);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.9);
 }
-.lan-card h2, .lan-card .modal-sub { text-align: center; }
+.lan-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(184, 145, 78, 0.32);
+}
+.lan-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
+  background: rgba(10, 14, 24, 0.95);
+  border: 1px solid rgba(184, 145, 78, 0.45);
+  border-radius: 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.lan-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #38e088;
+  flex-shrink: 0;
+}
+.lan-status-badge.busy .lan-status-dot { background: #f2be42; }
+.lan-status-badge.err { border-color: #d94a4a; color: #ffd4d4; }
+.lan-status-badge.err .lan-status-dot { background: #ff5c5c; }
+
+.lan-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  background: #070a12;
+  border: 1px solid rgba(184, 145, 78, 0.35);
+  border-radius: 4px;
+}
+.lan-tab {
+  min-height: 44px;
+  font-family: 'Cinzel', Georgia, serif;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--ink-muted);
+}
+.lan-tab[aria-selected="true"] {
+  background: linear-gradient(180deg, rgba(162, 52, 22, 0.94), rgba(96, 24, 13, 0.98));
+  border-color: var(--bronze-bright);
+  color: #fff8eb;
+}
+.lan-pane {
+  display: none;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+}
+.lan-pane.active { display: flex; }
+
+.lan-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-muted);
+  text-align: center;
+}
+.lan-code-plate {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 14px 12px;
+  background: #060910;
+  border: 1.5px solid var(--bronze-bright);
+  border-radius: 4px;
+}
+.lan-code-kicker {
+  font-family: 'Cinzel', Georgia, serif;
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  color: var(--ink-muted);
+}
+.lan-room-code {
+  font-family: 'Cinzel', Georgia, serif;
+  font-size: clamp(32px, 7vw, 44px);
+  font-weight: 900;
+  letter-spacing: 0.28em;
+  padding-left: 0.28em;
+  color: var(--bronze-bright);
+  line-height: 1.1;
+}
+.lan-url-preview {
+  width: 100%;
+  font-family: Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  background: rgba(14, 19, 31, 0.9);
+  padding: 6px 9px;
+  border-radius: 3px;
+  border: 1px solid rgba(184, 145, 78, 0.3);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lan-share-row {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 8px;
+}
+.lan-share-row button { min-height: 46px; font-size: 13px; }
+
+.lan-join-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lan-input-label {
+  font-family: 'Cinzel', Georgia, serif;
+  font-size: 11.5px;
+  letter-spacing: 0.1em;
+  color: var(--bronze-bright);
+  text-align: center;
+}
+.lan-input {
+  width: 100%;
+  min-height: 58px;
+  padding: 0 14px;
+  background: #060910;
+  border: 1.5px solid rgba(184, 145, 78, 0.72);
+  border-radius: 4px;
+  color: var(--bronze-bright);
+  font-family: 'Cinzel', Consolas, monospace;
+  font-size: 28px;
+  font-weight: 900;
+  letter-spacing: 0.36em;
+  padding-left: calc(14px + 0.36em);
+  text-align: center;
+}
+.lan-input::placeholder { color: rgba(200, 188, 164, 0.35); }
+.lan-input:focus-visible {
+  outline: 2px solid var(--bronze-bright);
+  outline-offset: 2px;
+  border-color: var(--bronze-bright);
+}
+.lan-feedback {
+  display: none;
+  padding: 10px 12px;
+  border-radius: 4px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-align: center;
+  background: rgba(16, 24, 39, 0.95);
+  border: 1px solid rgba(184, 145, 78, 0.5);
+  color: var(--ink);
+}
+.lan-feedback.show { display: block; }
+.lan-feedback.err {
+  background: #241015;
+  border-color: #d94a4a;
+  color: #ffd4d4;
+}
+#lan-waiting-box { display: none; flex-direction: column; gap: 10px; }
+#lan-waiting-box.open { display: flex; }
 .lan-box {
   padding: 10px 12px;
   background: rgba(8, 11, 18, 0.92);
-  border: 1px solid rgba(184, 145, 78, 0.45);
+  border: 1px solid rgba(184, 145, 78, 0.4);
   border-radius: 4px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-.lan-box.err {
-  background: #241015;
-  border-color: #d94a4a;
-  color: #ffd4d4;
 }
 .lan-box-head {
   display: flex;
@@ -230,60 +396,11 @@ body.select #cam-btn { display: none; }
   align-items: center;
   gap: 8px;
   font-family: 'Cinzel', Georgia, serif;
-  font-size: 12px;
+  font-size: 11.5px;
   letter-spacing: 0.08em;
   color: var(--bronze-bright);
 }
-.lan-url-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.lan-url-code {
-  font-family: Consolas, monospace;
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--bronze-bright);
-  background: #060910;
-  padding: 6px 9px;
-  border: 1px solid rgba(184, 145, 78, 0.45);
-  border-radius: 3px;
-  word-break: break-all;
-  flex: 1;
-}
-.lan-mini-btn {
-  min-height: 44px;
-  padding: 0 12px;
-  font-size: 12px;
-  border-color: var(--bronze);
-  flex-shrink: 0;
-}
-.lan-room-code {
-  font-family: 'Cinzel', Georgia, serif;
-  font-size: clamp(28px, 6vw, 38px);
-  font-weight: 900;
-  letter-spacing: 0.24em;
-  text-align: center;
-  color: var(--bronze-bright);
-  padding: 8px 10px;
-  background: #060910;
-  border: 1.5px solid var(--bronze-bright);
-  border-radius: 4px;
-}
-.lan-note {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--ink-muted);
-}
-.lan-box.err .lan-note { color: #ffd4d4; }
-.lan-rooms-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
+.lan-rooms-list { display: flex; flex-direction: column; gap: 6px; }
 .lan-room-item {
   display: flex;
   align-items: center;
@@ -294,54 +411,13 @@ body.select #cam-btn { display: none; }
   border: 1px solid rgba(184, 145, 78, 0.45);
   border-radius: 4px;
 }
-.lan-room-item strong {
-  color: var(--bronze-bright);
-  font-family: 'Cinzel', Georgia, serif;
-  font-size: 13px;
-}
-.lan-room-item span {
-  display: block;
-  font-size: 11.5px;
-  color: var(--ink-muted);
-}
-.lan-join-form {
-  display: flex;
-  gap: 8px;
-  align-items: stretch;
-}
-.lan-input {
-  flex: 1;
-  min-width: 0;
-  min-height: 46px;
-  padding: 0 12px;
-  background: #060910;
-  border: 1.5px solid rgba(184, 145, 78, 0.65);
-  border-radius: 4px;
-  color: var(--ink);
-  font-family: Consolas, monospace;
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: 0.16em;
-  text-align: center;
-}
-.lan-input:focus-visible {
-  outline: 2px solid var(--bronze-bright);
-  outline-offset: 2px;
-  border-color: var(--bronze-bright);
-}
-.lan-err-text {
-  margin: 0;
-  font-size: 12px;
-  color: #ffb4b4;
-  display: none;
-}
-.lan-err-text.show { display: block; }
-#lan-waiting-box { display: none; }
-#lan-waiting-box.open { display: flex; }
+.lan-room-item strong { color: var(--bronze-bright); font-family: 'Cinzel', Georgia, serif; font-size: 13px; }
+.lan-room-item span { display: block; font-size: 11.5px; color: var(--ink-muted); }
+.lan-mini-btn { min-height: 44px; padding: 0 12px; font-size: 12px; border-color: var(--bronze); flex-shrink: 0; }
 .lan-pill {
   display: none;
   padding: 4px 10px;
-  background: rgba(14, 52, 34, 0.92);
+  background: rgba(14, 52, 34, 0.94);
   border: 1px solid #52e098;
   border-radius: 4px;
   font-size: 11.5px;
@@ -360,7 +436,9 @@ body.select #cam-btn { display: none; }
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgba(5, 7, 13, 0.78);
+  background: rgba(4, 6, 12, 0.84);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   overflow-y: auto;
 }
 .modal-backdrop.open { display: flex; }
@@ -1788,60 +1866,66 @@ body.fight.touch-on .hud-bottom {
   </div>
 </div>
 
-<!-- Online P2P (WebRTC PeerJS) & WiFi LAN Multiplayer Lobby Modal -->
+<!-- Forged AAA Online & WiFi Multiplayer Lobby Modal -->
 <div id="lan-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="lan-title">
   <div class="modal-card lan-card">
-    <h2 id="lan-title">MULTIPLAYER 2 PEMAIN</h2>
-    <p class="modal-sub">Main langsung via WebRTC (tanpa .bat) atau WiFi LAN</p>
-
-    <div class="lan-box" id="lan-status-box" role="status" aria-live="polite">
-      <div class="lan-box-head">
-        <span id="lan-status-title">ONLINE P2P (WEBRTC) SIAP</span>
-        <button id="lan-refresh-btn" class="lan-mini-btn" type="button">Segarkan</button>
-      </div>
-      <p class="lan-note" id="lan-status-msg">Buat room untuk dapat kode 4 digit, lalu bagikan link ke teman (bisa langsung dari github.io tanpa .bat).</p>
-      <div class="lan-url-row" id="lan-url-row" style="display:none">
-        <span class="lan-url-code" id="lan-url-text"></span>
-        <button id="lan-copy-btn" class="lan-mini-btn" type="button">Salin Link</button>
+    <div class="lan-head">
+      <h2 id="lan-title">ARENA MULTIPLAYER</h2>
+      <p class="modal-sub">2 Pemain Online &amp; WiFi &middot; Langsung Main Tanpa .bat</p>
+      <div class="lan-status-badge" id="lan-status-badge" role="status" aria-live="polite">
+        <span class="lan-status-dot" aria-hidden="true"></span>
+        <span id="lan-status-text">Jalur Online Siap</span>
       </div>
     </div>
 
-    <!-- Waiting Room Box (visible while Host waits for P2) -->
-    <div class="lan-box" id="lan-waiting-box">
-      <div class="lan-box-head">
-        <span id="lan-wait-label">KODE ROOM P2P ANDA</span>
-        <span>HOST (P1)</span>
-      </div>
-      <div class="lan-room-code" id="lan-code-display">0000</div>
-      <p class="lan-note" id="lan-wait-msg">Bagikan kode atau salin link di atas ke HP/laptop teman, lalu klik Gabung.</p>
-      <button id="lan-cancel-btn" class="menu-btn" type="button">Batalkan Room</button>
+    <div class="lan-tabs" role="tablist" aria-label="Pilih Peran Multiplayer">
+      <button id="lan-tab-host" class="lan-tab" type="button" role="tab" aria-selected="true" aria-controls="lan-pane-host">Buat Room (P1)</button>
+      <button id="lan-tab-join" class="lan-tab" type="button" role="tab" aria-selected="false" aria-controls="lan-pane-join">Gabung Room (P2)</button>
     </div>
 
-    <!-- Host + Join Controls -->
-    <div id="lan-lobby-controls" style="display:flex;flex-direction:column;gap:10px">
-      <button id="lan-create-btn" class="menu-primary-cta primary-btn" type="button">Buat Room P2P (Host P1)</button>
+    <!-- TAB 1: HOST (Create Room) -->
+    <div id="lan-pane-host" class="lan-pane active" role="tabpanel" aria-labelledby="lan-tab-host">
+      <div id="lan-host-idle" style="display:flex;flex-direction:column;gap:12px">
+        <p class="lan-lead">Buat kode room 4 digit dan bagikan link ke HP atau laptop teman untuk bertarung real-time lintas WiFi maupun paket data.</p>
+        <button id="lan-create-btn" class="menu-primary-cta primary-btn" type="button">Buat Room Baru (Host P1)</button>
+      </div>
+
+      <div id="lan-waiting-box">
+        <div class="lan-code-plate">
+          <span class="lan-code-kicker">KODE ROOM ANDA</span>
+          <div class="lan-room-code" id="lan-code-display">0000</div>
+          <div class="lan-url-preview" id="lan-url-text"></div>
+        </div>
+        <div class="lan-share-row">
+          <button id="lan-copy-btn" class="primary-btn" type="button">Salin Link Room</button>
+          <button id="lan-copy-code-btn" type="button">Salin Kode</button>
+        </div>
+        <p class="lan-lead" id="lan-wait-msg">Menunggu Player 2 membuka link atau memasukkan kode di atas...</p>
+        <button id="lan-cancel-btn" class="menu-btn" type="button">Batalkan Room</button>
+      </div>
+    </div>
+
+    <!-- TAB 2: GUEST (Join Room) -->
+    <div id="lan-pane-join" class="lan-pane" role="tabpanel" aria-labelledby="lan-tab-join">
+      <form class="lan-join-form" id="lan-join-form">
+        <label class="lan-input-label" for="lan-code-input">MASUKKAN KODE ROOM 4 DIGIT</label>
+        <input id="lan-code-input" class="lan-input" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="0000" autocomplete="off">
+        <button id="lan-join-btn" class="menu-primary-cta primary-btn" type="submit">Gabung ke Room</button>
+      </form>
 
       <div class="lan-box" id="lan-rooms-box" style="display:none">
         <div class="lan-box-head">
           <span>ROOM WIFI LOKAL AKTIF</span>
           <span id="lan-room-count">0 Room</span>
         </div>
-        <div class="lan-rooms-list" id="lan-rooms-list">
-          <p class="lan-note">Belum ada room terbuka di WiFi ini.</p>
-        </div>
-      </div>
-
-      <div class="lan-box">
-        <div class="lan-box-head"><span>GABUNG PAKAI KODE 4 DIGIT</span></div>
-        <form class="lan-join-form" id="lan-join-form">
-          <input id="lan-code-input" class="lan-input" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="1234" autocomplete="off" aria-label="Kode Room 4 Digit">
-          <button id="lan-join-btn" class="primary-btn lan-mini-btn" type="submit">Gabung</button>
-        </form>
-        <p class="lan-err-text" id="lan-join-err" role="alert"></p>
+        <div class="lan-rooms-list" id="lan-rooms-list"></div>
       </div>
     </div>
 
-    <button id="lan-close-btn" class="menu-btn" type="button">Tutup</button>
+    <!-- Single Clean Feedback Banner (never duplicated!) -->
+    <div class="lan-feedback" id="lan-feedback" role="alert" aria-live="polite"></div>
+
+    <button id="lan-close-btn" class="menu-btn" type="button">Kembali ke Menu</button>
   </div>
 </div>
 
