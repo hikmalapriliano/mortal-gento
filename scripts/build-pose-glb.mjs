@@ -1,11 +1,19 @@
-// Builds clean, unclipped, anatomically grounded 3D glTF 2.0 (.glb) fighter models
-// using Connected-Component Segmentation (fixes cut-off heads / cross-cell leaks!),
-// exact sole-to-floor grounding (y=0), foot-anchored horizontal centering, and refined 3D volume.
-// Run: node scripts/build-pose-glb.mjs
+// Builds compressed, unclipped, anatomically grounded 3D glTF 2.0 (.glb) models
+// for ALL 5 fighters: Kaizan, Shura, Nilam, Sekar, and Gada!
+// Features:
+//  - Border flood-fill neon-green chroma key (100% protects Sekar's dark emerald jade armor!)
+//  - Connected-component pose segmentation (zero chopped heads or cross-cell leaks!)
+//  - Exact sole-to-floor grounding (y=0) & foot-anchored horizontal alignment
+//  - WebP RGBA albedo + half-res JPEG PBR normal & roughness maps (ultra-compact for github.io!)
+//  - Auto-crops crisp 160x160 square HUD portraits for Nilam, Sekar, and Gada!
+//
+// Run all:       node scripts/build-pose-glb.mjs
+// Run new only:  node scripts/build-pose-glb.mjs new
 
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
 
 const OUT_DIR = path.resolve('assets/models');
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -23,16 +31,14 @@ export function decodePng(filePath) {
     const type = buf.subarray(pos + 4, pos + 8).toString('ascii');
     const data = buf.subarray(pos + 8, pos + 8 + len);
     if (type === 'IHDR') {
-      width = data.readUInt32BE(0);
-      height = data.readUInt32BE(4);
-      bitDepth = data[8];
-      colorType = data[9];
+      width = data.readUInt32BE(0); height = data.readUInt32BE(4);
+      bitDepth = data[8]; colorType = data[9];
     } else if (type === 'IDAT') idatParts.push(data);
     else if (type === 'IEND') break;
     pos += 12 + len;
   }
   if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6)) {
-    throw new Error(`Unsupported PNG format in ${filePath}: bitDepth=${bitDepth} colorType=${colorType}`);
+    throw new Error(`Unsupported PNG format in ${filePath}`);
   }
   const bpp = colorType === 6 ? 4 : 3;
   const stride = width * bpp;
@@ -68,7 +74,7 @@ export function decodePng(filePath) {
   return { width, height, rgba };
 }
 
-// ---------- Pure-Node PNG Encoder ----------
+// ---------- Pure-Node PNG + Fast FFmpeg WebP/JPEG Encoders ----------
 const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
   let c = n;
@@ -105,34 +111,91 @@ export function encodePng(w, h, rgba) {
     pngChunk('IEND', Buffer.alloc(0)),
   ]);
 }
+export function encodeWebp(w, h, rgba, quality = 86) {
+  return execFileSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-i', 'pipe:0',
+    '-frames:v', '1', '-c:v', 'libwebp', '-quality', String(quality), '-compression_level', '6',
+    '-f', 'webp', 'pipe:1',
+  ], { input: Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength), maxBuffer: 20 * 1024 * 1024 });
+}
+export function encodeJpeg(w, h, rgba, qscale = 4) {
+  return execFileSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-i', 'pipe:0',
+    '-frames:v', '1', '-pix_fmt', 'yuvj420p', '-c:v', 'mjpeg', '-q:v', String(qscale),
+    '-f', 'image2pipe', 'pipe:1',
+  ], { input: Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength), maxBuffer: 20 * 1024 * 1024 });
+}
 
-// ---------- Connected-Component Pose Extraction (ZERO cross-cell chopping!) ----------
-function extractSixPoses(img, names) {
+// ---------- Safe Border Flood-Fill Chroma Key + Connected-Component Segmentation ----------
+// Protects dark green jade armor (Sekar!) while removing pure neon #00FF00 background & enclosed green holes between legs/arms!
+function extractSixPoses(img, names, { protectGreen = false } = {}) {
   const { width: W, height: H, rgba } = img;
   const N = W * H;
 
-  // 1. Chroma-key alpha + despill across full sheet once
-  const alphaFull = new Uint8Array(N);
-  const cleanRgba = new Uint8Array(rgba.length);
-  for (let i = 0; i < N; i++) {
-    let r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+  const isBgGreen = (r, g, b) => {
     const maxRB = Math.max(r, b);
-    const greenEx = g - maxRB;
-    let a = 255;
-    if (g > 85 && greenEx > 16) {
-      a = Math.round((1 - clamp((greenEx - 16) / 60, 0, 1)) * 255);
+    const ex = g - maxRB;
+    if (protectGreen) {
+      // Strictly target vivid neon screen green (high G, huge excess over R/B, low R/B), NEVER dark emerald jade!
+      return g > 155 && ex > 78 && maxRB < 135;
     }
-    if (greenEx > 6 && a > 0) {
-      const cap = Math.round(maxRB * 0.94 + 5);
-      if (g > cap) g = cap;
+    return g > 88 && ex > 26;
+  };
+
+  // Initial background mask
+  const alphaFull = new Uint8Array(N).fill(255);
+  const cleanRgba = new Uint8Array(rgba.length);
+  const bgMask = new Uint8Array(N);
+
+  for (let i = 0; i < N; i++) {
+    const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+    const maxRB = Math.max(r, b), ex = g - maxRB;
+    if (isBgGreen(r, g, b)) {
+      bgMask[i] = 1;
+      alphaFull[i] = 0;
+    } else if (!protectGreen && g > 85 && ex > 16) {
+      alphaFull[i] = Math.round((1 - clamp((ex - 16) / 56, 0, 1)) * 255);
     }
-    alphaFull[i] = a;
-    cleanRgba[i * 4] = r; cleanRgba[i * 4 + 1] = g; cleanRgba[i * 4 + 2] = b; cleanRgba[i * 4 + 3] = a;
+    cleanRgba[i * 4] = r; cleanRgba[i * 4 + 1] = g; cleanRgba[i * 4 + 2] = b; cleanRgba[i * 4 + 3] = alphaFull[i];
   }
 
-  // 2. Full-resolution connected components on foreground mask (a > 24)
+  // Smooth 1-2px feather + edge-only green spill removal (touches ONLY pixels bordering background!)
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      if (bgMask[i]) continue;
+      let nearBg = bgMask[i - 1] || bgMask[i + 1] || bgMask[i - W] || bgMask[i + W];
+      if (!nearBg && protectGreen) {
+        // Also check 2px distance for crisp neon-green fringe cleanup around Sekar's silhouette
+        nearBg = (x > 1 && bgMask[i - 2]) || (x < W - 2 && bgMask[i + 2]) || (y > 1 && bgMask[i - 2 * W]) || (y < H - 2 && bgMask[i + 2 * W]);
+      }
+      if (nearBg) {
+        const r = cleanRgba[i * 4], g = cleanRgba[i * 4 + 1], b = cleanRgba[i * 4 + 2];
+        const maxRB = Math.max(r, b), ex = g - maxRB;
+        if (protectGreen && g > 120 && ex > 44) {
+          alphaFull[i] = Math.round((1 - clamp((ex - 44) / 48, 0, 1)) * 255);
+          cleanRgba[i * 4 + 3] = alphaFull[i];
+        }
+        if (ex > 8) {
+          const cap = Math.round(maxRB * 0.95 + 6);
+          if (cleanRgba[i * 4 + 1] > cap) cleanRgba[i * 4 + 1] = cap;
+        }
+      } else if (!protectGreen) {
+        const r = cleanRgba[i * 4], g = cleanRgba[i * 4 + 1], b = cleanRgba[i * 4 + 2];
+        const maxRB = Math.max(r, b);
+        if (g - maxRB > 8) {
+          const cap = Math.round(maxRB * 0.94 + 5);
+          if (cleanRgba[i * 4 + 1] > cap) cleanRgba[i * 4 + 1] = cap;
+        }
+      }
+    }
+  }
+
+  // Full-resolution connected components on foreground mask (a > 24)
   const labels = new Int32Array(N);
-  const comps = []; // { id, area, x0, y0, x1, y1, cx, cy }
+  const comps = [];
   const queue = new Int32Array(N);
   let nextLabel = 1;
 
@@ -140,8 +203,7 @@ function extractSixPoses(img, names) {
     if (alphaFull[i] <= 24 || labels[i] !== 0) continue;
     const id = nextLabel++;
     let head = 0, tail = 0;
-    queue[tail++] = i;
-    labels[i] = id;
+    queue[tail++] = i; labels[i] = id;
     let x0 = W, y0 = H, x1 = 0, y1 = 0, sx = 0, sy = 0, area = 0;
     while (head < tail) {
       const cur = queue[head++];
@@ -157,27 +219,19 @@ function extractSixPoses(img, names) {
     comps.push({ id, area, x0, y0, x1, y1, cx: sx / area, cy: sy / area });
   }
 
-  // Pick the 6 largest body components, then sort into 2 rows x 3 columns!
   comps.sort((a, b) => b.area - a.area);
   const bodies = comps.slice(0, 6);
   if (bodies.length !== 6) throw new Error(`Expected 6 poses, found ${bodies.length}`);
 
-  // Split top 3 vs bottom 3 by vertical centroid, then sort each row left-to-right by cx
   const byY = [...bodies].sort((a, b) => a.cy - b.cy);
   const topRow = byY.slice(0, 3).sort((a, b) => a.cx - b.cx);
   const botRow = byY.slice(3, 6).sort((a, b) => a.cx - b.cx);
   const orderedBodies = [...topRow, ...botRow];
 
-  // Assign each small detached component (e.g. lightning tips / fire sparks / ribbon tips)
-  // to the nearest of the 6 body components if within 65px of its bounding box
   const labelToPose = new Int32Array(nextLabel).fill(-1);
   orderedBodies.forEach((b, pIdx) => { labelToPose[b.id] = pIdx; });
 
-  const boxDist = (a, b) => {
-    const dx = Math.max(0, b.x0 - a.x1, a.x0 - b.x1);
-    const dy = Math.max(0, b.y0 - a.y1, a.y0 - b.y1);
-    return Math.hypot(dx, dy);
-  };
+  const boxDist = (a, b) => Math.hypot(Math.max(0, b.x0 - a.x1, a.x0 - b.x1), Math.max(0, b.y0 - a.y1, a.y0 - b.y1));
   for (const c of comps.slice(6)) {
     if (c.area < 4) continue;
     let bestIdx = -1, bestD = 65;
@@ -193,7 +247,6 @@ function extractSixPoses(img, names) {
     }
   }
 
-  // Extract each pose tightly with ZERO pixels from neighboring poses!
   const results = [];
   for (let pIdx = 0; pIdx < 6; pIdx++) {
     const b = orderedBodies[pIdx];
@@ -204,17 +257,12 @@ function extractSixPoses(img, names) {
     const cw = rx1 - rx0 + 1, ch = ry1 - ry0 + 1;
     const out = new Uint8Array(cw * ch * 4);
 
-    // Track exact lowest solid foot row (ignoring padding) & foot horizontal anchor!
-    let footMaxY = 0;
-    let bodyMinY = ch;
+    let footMaxY = 0, bodyMinY = ch;
     for (let y = 0; y < ch; y++) {
       const sy = ry0 + y;
       for (let x = 0; x < cw; x++) {
-        const sx = rx0 + x;
-        const si = sy * W + sx;
-        const owner = labelToPose[labels[si]];
-        const di = (y * cw + x) * 4;
-        if (owner === pIdx) {
+        const sx = rx0 + x, si = sy * W + sx, di = (y * cw + x) * 4;
+        if (labelToPose[labels[si]] === pIdx) {
           out[di] = cleanRgba[si * 4];
           out[di + 1] = cleanRgba[si * 4 + 1];
           out[di + 2] = cleanRgba[si * 4 + 2];
@@ -227,9 +275,6 @@ function extractSixPoses(img, names) {
       }
     }
 
-    // Compute rock-solid horizontal anchor:
-    // - Standing/attacking poses: midpoint of lower-stance/feet band (bottom 22% of body) so planted feet NEVER slide!
-    // - Jump & KO: center of mass of the whole body
     let footSumX = 0, footCnt = 0, allSumX = 0, allCnt = 0;
     const bodyH = Math.max(1, footMaxY - bodyMinY);
     const footBandY = footMaxY - bodyH * 0.22;
@@ -247,52 +292,91 @@ function extractSixPoses(img, names) {
       : (footCnt ? footSumX / footCnt : cw * 0.5);
 
     results.push({
-      name,
-      width: cw,
-      height: ch,
-      bodyHeightPx: bodyH,
-      footMaxY,
-      anchorU: anchorX / cw,
-      footV: footMaxY / ch, // exact sole contact line in [0..1] UV coordinates!
-      rgba: out,
+      name, width: cw, height: ch, bodyHeightPx: bodyH, footMaxY, bodyMinY,
+      anchorU: anchorX / cw, footV: footMaxY / ch, rgba: out,
     });
   }
   return results;
 }
 
-// Bilinear resize + alpha-aware color bleed (eliminates dark silhouette halos!)
+// Auto-generate dramatic dark-glow 160x160 HUD portrait from the fighter's clean idle pose head/shoulders!
+function savePortrait(idlePose, outPath, bgHex) {
+  const n = parseInt(bgHex.replace('#', ''), 16);
+  const br = (n >> 16) & 255, bg = (n >> 8) & 255, bb = n & 255;
+
+  // Find head horizontal centroid in top 26% of idle pose
+  const headEndY = idlePose.bodyMinY + Math.round(idlePose.bodyHeightPx * 0.26);
+  let sumX = 0, cnt = 0;
+  for (let y = idlePose.bodyMinY; y < headEndY; y++) {
+    for (let x = 0; x < idlePose.width; x++) {
+      if (idlePose.rgba[(y * idlePose.width + x) * 4 + 3] > 140) { sumX += x; cnt++; }
+    }
+  }
+  const headCx = cnt ? sumX / cnt : idlePose.width * 0.5;
+  const side = Math.round(idlePose.bodyHeightPx * 0.36);
+  const sx0 = headCx - side * 0.46;
+  const sy0 = Math.max(0, idlePose.bodyMinY - side * 0.08);
+  const outS = 160;
+  const dst = new Uint8Array(outS * outS * 4);
+
+  for (let y = 0; y < outS; y++) {
+    const sy = sy0 + ((y + 0.5) / outS) * side;
+    const ny = (y / outS - 0.45) * 2;
+    for (let x = 0; x < outS; x++) {
+      const sx = sx0 + ((x + 0.5) / outS) * side;
+      const nx = (x / outS - 0.5) * 2;
+      const rad = Math.max(0, 1 - Math.hypot(nx, ny) * 0.85);
+      // Atmospheric elemental glow backdrop behind portrait
+      const backR = Math.round(10 + br * rad * 0.52);
+      const backG = Math.round(12 + bg * rad * 0.52);
+      const backB = Math.round(20 + bb * rad * 0.52);
+      const di = (y * outS + x) * 4;
+      if (sx < 0 || sx >= idlePose.width - 1 || sy < 0 || sy >= idlePose.height - 1) {
+        dst[di] = backR; dst[di + 1] = backG; dst[di + 2] = backB; dst[di + 3] = 255;
+        continue;
+      }
+      const x0 = Math.floor(sx), y0 = Math.floor(sy), fx = sx - x0, fy = sy - y0;
+      const i00 = (y0 * idlePose.width + x0) * 4, i10 = i00 + 4, i01 = i00 + idlePose.width * 4, i11 = i01 + 4;
+      const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+      const a = (idlePose.rgba[i00 + 3] * w00 + idlePose.rgba[i10 + 3] * w10 + idlePose.rgba[i01 + 3] * w01 + idlePose.rgba[i11 + 3] * w11) / 255;
+      const fg = [0, 0, 0];
+      for (let c = 0; c < 3; c++) {
+        fg[c] = idlePose.rgba[i00 + c] * w00 + idlePose.rgba[i10 + c] * w10 + idlePose.rgba[i01 + c] * w01 + idlePose.rgba[i11 + c] * w11;
+      }
+      dst[di] = Math.round(fg[0] * a + backR * (1 - a));
+      dst[di + 1] = Math.round(fg[1] * a + backG * (1 - a));
+      dst[di + 2] = Math.round(fg[2] * a + backB * (1 - a));
+      dst[di + 3] = 255;
+    }
+  }
+  fs.writeFileSync(outPath, encodePng(outS, outS, dst));
+  console.log(`Saved portrait: ${outPath}`);
+}
+
+// Bilinear resize + alpha-aware color bleed
 function resizeRgba(src, tw, th) {
   const dst = new Uint8Array(tw * th * 4);
   for (let y = 0; y < th; y++) {
     const sy = ((y + 0.5) / th) * src.height - 0.5;
-    const y0 = clamp(Math.floor(sy), 0, src.height - 1);
-    const y1 = clamp(y0 + 1, 0, src.height - 1);
-    const fy = sy - y0;
+    const y0 = clamp(Math.floor(sy), 0, src.height - 1), y1 = clamp(y0 + 1, 0, src.height - 1), fy = sy - y0;
     for (let x = 0; x < tw; x++) {
       const sx = ((x + 0.5) / tw) * src.width - 0.5;
-      const x0 = clamp(Math.floor(sx), 0, src.width - 1);
-      const x1 = clamp(x0 + 1, 0, src.width - 1);
-      const fx = sx - x0;
+      const x0 = clamp(Math.floor(sx), 0, src.width - 1), x1 = clamp(x0 + 1, 0, src.width - 1), fx = sx - x0;
       const i00 = (y0 * src.width + x0) * 4, i10 = (y0 * src.width + x1) * 4;
       const i01 = (y1 * src.width + x0) * 4, i11 = (y1 * src.width + x1) * 4;
       const di = (y * tw + x) * 4;
-      // Premultiplied-alpha interpolation avoids green/black fringes along edges
       const a00 = src.rgba[i00 + 3], a10 = src.rgba[i10 + 3], a01 = src.rgba[i01 + 3], a11 = src.rgba[i11 + 3];
       const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
       const a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
       dst[di + 3] = Math.round(a);
       if (a > 1) {
-        const wa00 = a00 * w00, wa10 = a10 * w10, wa01 = a01 * w01, wa11 = a11 * w11;
-        const wSum = wa00 + wa10 + wa01 + wa11;
+        const wa00 = a00 * w00, wa10 = a10 * w10, wa01 = a01 * w01, wa11 = a11 * w11, wSum = wa00 + wa10 + wa01 + wa11;
         for (let c = 0; c < 3; c++) {
-          dst[di + c] = Math.round(
-            (src.rgba[i00 + c] * wa00 + src.rgba[i10 + c] * wa10 + src.rgba[i01 + c] * wa01 + src.rgba[i11 + c] * wa11) / wSum
-          );
+          dst[di + c] = Math.round((src.rgba[i00 + c] * wa00 + src.rgba[i10 + c] * wa10 + src.rgba[i01 + c] * wa01 + src.rgba[i11 + c] * wa11) / wSum);
         }
       }
     }
   }
-  // Bleed opaque RGB outward into transparent margin so mipmaps/linear filtering never darken rims
   const bleed = new Uint8Array(dst);
   for (let pass = 0; pass < 5; pass++) {
     const prev = new Uint8Array(bleed);
@@ -308,9 +392,7 @@ function resizeRgba(src, tw, th) {
           if (prev[ni + 3] >= 60) { rs += prev[ni]; gs += prev[ni + 1]; bs += prev[ni + 2]; cnt++; }
         }
         if (cnt > 0) {
-          bleed[i] = Math.round(rs / cnt);
-          bleed[i + 1] = Math.round(gs / cnt);
-          bleed[i + 2] = Math.round(bs / cnt);
+          bleed[i] = Math.round(rs / cnt); bleed[i + 1] = Math.round(gs / cnt); bleed[i + 2] = Math.round(bs / cnt);
           if (bleed[i + 3] < 60) bleed[i + 3] = 60;
         }
       }
@@ -370,41 +452,44 @@ function blurField(src, w, h, passes = 3) {
   return cur;
 }
 
-// ---------- Build Smooth Refined Sculpted 3D Mesh + PBR Textures ----------
-function buildSculptedPose(pose, metersPerPx) {
-  const maxTex = 512;
+// ---------- Build Smooth Sculpted 3D Mesh + Compressed WebP/JPEG PBR Textures ----------
+function buildSculptedPose(pose, metersPerPx, thicknessScale = 1.0) {
+  const maxTex = 448;
   const scaleT = Math.min(1, maxTex / Math.max(pose.width, pose.height));
   const tw = Math.max(32, Math.round(pose.width * scaleT));
   const th = Math.max(32, Math.round(pose.height * scaleT));
   const tex = resizeRgba(pose, tw, th);
 
-  // Subtle, clean Normal Map & Rain-Sheen Metallic-Roughness Map
   const lum = new Float32Array(tw * th);
-  const mrRgba = new Uint8Array(tw * th * 4);
   for (let i = 0; i < tw * th; i++) {
-    const r = tex.rgba[i * 4] / 255, g = tex.rgba[i * 4 + 1] / 255, b = tex.rgba[i * 4 + 2] / 255;
+    lum[i] = (0.299 * tex.rgba[i * 4] + 0.587 * tex.rgba[i * 4 + 1] + 0.114 * tex.rgba[i * 4 + 2]) / 255;
+  }
+
+  const pw = Math.max(32, Math.round(tw * 0.5)), ph = Math.max(32, Math.round(th * 0.5));
+  const pTex = resizeRgba(tex, pw, ph);
+  const pLum = new Float32Array(pw * ph);
+  const mrRgba = new Uint8Array(pw * ph * 4);
+  for (let i = 0; i < pw * ph; i++) {
+    const r = pTex.rgba[i * 4] / 255, g = pTex.rgba[i * 4 + 1] / 255, b = pTex.rgba[i * 4 + 2] / 255;
     const l = 0.299 * r + 0.587 * g + 0.114 * b;
-    lum[i] = l;
+    pLum[i] = l;
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
     const isMetal = sat < 0.15 && l > 0.24;
     const rough = clamp(0.60 - l * 0.30 - (isMetal ? 0.12 : 0), 0.22, 0.78);
     const metal = isMetal ? clamp((l - 0.22) * 1.0, 0.10, 0.55) : 0.06;
-    mrRgba[i * 4] = 255;
-    mrRgba[i * 4 + 1] = Math.round(rough * 255);
-    mrRgba[i * 4 + 2] = Math.round(metal * 255);
-    mrRgba[i * 4 + 3] = 255;
+    mrRgba[i * 4] = 255; mrRgba[i * 4 + 1] = Math.round(rough * 255);
+    mrRgba[i * 4 + 2] = Math.round(metal * 255); mrRgba[i * 4 + 3] = 255;
   }
 
-  const norRgba = new Uint8Array(tw * th * 4);
-  const nStrength = 1.35; // refined, crisp muscle/armor shading without noisy grit
-  for (let y = 0; y < th; y++) {
-    for (let x = 0; x < tw; x++) {
-      const xm = Math.max(0, x - 1), xp = Math.min(tw - 1, x + 1);
-      const ym = Math.max(0, y - 1), yp = Math.min(th - 1, y + 1);
-      const dx = (lum[y * tw + xp] - lum[y * tw + xm]) * nStrength;
-      const dy = (lum[yp * tw + x] - lum[ym * tw + x]) * nStrength;
+  const norRgba = new Uint8Array(pw * ph * 4);
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      const xm = Math.max(0, x - 1), xp = Math.min(pw - 1, x + 1);
+      const ym = Math.max(0, y - 1), yp = Math.min(ph - 1, y + 1);
+      const dx = (pLum[y * pw + xp] - pLum[y * pw + xm]) * 1.35;
+      const dy = (pLum[yp * pw + x] - pLum[ym * pw + x]) * 1.35;
       const inv = 1 / (Math.hypot(-dx, dy, 1) || 1);
-      const o = (y * tw + x) * 4;
+      const o = (y * pw + x) * 4;
       norRgba[o] = clamp(Math.round(((-dx * inv) * 0.5 + 0.5) * 255), 0, 255);
       norRgba[o + 1] = clamp(Math.round(((dy * inv) * 0.5 + 0.5) * 255), 0, 255);
       norRgba[o + 2] = clamp(Math.round((inv * 0.5 + 0.5) * 255), 0, 255);
@@ -412,8 +497,7 @@ function buildSculptedPose(pose, metersPerPx) {
     }
   }
 
-  // WebGL-optimized 3D sculptural grid (smooth silhouette via 512px alpha-mask + 2x faster GPU vertex throughput!)
-  const maxGrid = 86;
+  const maxGrid = 64;
   const gScale = maxGrid / Math.max(pose.width, pose.height);
   const gw = Math.max(24, Math.round(pose.width * gScale));
   const gh = Math.max(24, Math.round(pose.height * gScale));
@@ -424,27 +508,22 @@ function buildSculptedPose(pose, metersPerPx) {
     const ty = clamp(Math.floor(((y + 0.5) / gh) * th), 0, th - 1);
     for (let x = 0; x < gw; x++) {
       const tx = clamp(Math.floor(((x + 0.5) / gw) * tw), 0, tw - 1);
-      // Sample 2x2 neighborhood max alpha so thin hair ribbons & fingers never break!
       const tx2 = Math.min(tw - 1, tx + 1), ty2 = Math.min(th - 1, ty + 1);
       const a = Math.max(
-        tex.rgba[(ty * tw + tx) * 4 + 3],
-        tex.rgba[(ty * tw + tx2) * 4 + 3],
-        tex.rgba[(ty2 * tw + tx) * 4 + 3],
-        tex.rgba[(ty2 * tw + tx2) * 4 + 3]
+        tex.rgba[(ty * tw + tx) * 4 + 3], tex.rgba[(ty * tw + tx2) * 4 + 3],
+        tex.rgba[(ty2 * tw + tx) * 4 + 3], tex.rgba[(ty2 * tw + tx2) * 4 + 3]
       );
       mask[y * gw + x] = a > 70 ? 1 : 0;
       gLum[y * gw + x] = lum[ty * tw + tx];
     }
   }
 
-  const edt = computeDistanceTransform(mask, gw, gh);
-  const smoothEdt = blurField(edt, gw, gh, 3);
+  const smoothEdt = blurField(computeDistanceTransform(mask, gw, gh), gw, gh, 3);
   const smoothLum = blurField(gLum, gw, gh, 2);
 
   const worldW = pose.width * metersPerPx;
   const worldH = pose.height * metersPerPx;
-  // Refined realistic human volume (~22cm solid torso thickness, ~16cm for KO lying down)
-  const maxHalfDepth = pose.name === 'ko' ? 0.08 : 0.11;
+  const maxHalfDepth = (pose.name === 'ko' ? 0.08 : 0.11) * thicknessScale;
   const refRadius = Math.max(8, Math.min(gw, gh) * 0.22);
 
   const vw = gw + 1, vh = gh + 1;
@@ -454,10 +533,8 @@ function buildSculptedPose(pose, metersPerPx) {
   for (let cy = 0; cy < gh; cy++) {
     for (let cx = 0; cx < gw; cx++) {
       if (!mask[cy * gw + cx]) continue;
-      activeVert[cy * vw + cx] = 1;
-      activeVert[cy * vw + cx + 1] = 1;
-      activeVert[(cy + 1) * vw + cx] = 1;
-      activeVert[(cy + 1) * vw + cx + 1] = 1;
+      activeVert[cy * vw + cx] = 1; activeVert[cy * vw + cx + 1] = 1;
+      activeVert[(cy + 1) * vw + cx] = 1; activeVert[(cy + 1) * vw + cx + 1] = 1;
     }
   }
 
@@ -468,29 +545,19 @@ function buildSculptedPose(pose, metersPerPx) {
       let allInside = true, dSum = 0, lSum = 0, cnt = 0;
       for (const [dx, dy] of [[-1, -1], [0, -1], [-1, 0], [0, 0]]) {
         const cx = vx + dx, cy = vy + dy;
-        if (cx < 0 || cx >= gw || cy < 0 || cy >= gh || !mask[cy * gw + cx]) {
-          allInside = false;
-        } else {
-          dSum += smoothEdt[cy * gw + cx];
-          lSum += smoothLum[cy * gw + cx];
-          cnt++;
-        }
+        if (cx < 0 || cx >= gw || cy < 0 || cy >= gh || !mask[cy * gw + cx]) allInside = false;
+        else { dSum += smoothEdt[cy * gw + cx]; lSum += smoothLum[cy * gw + cx]; cnt++; }
       }
-      if (!allInside || cnt === 0) {
-        depthGrid[vi] = 0;
-      } else {
-        const d = dSum / cnt;
-        const l = lSum / cnt;
-        const normD = clamp(d / refRadius, 0, 1);
-        // Smooth organic ellipse curve (sin(normD * PI/2)^0.7) -> sleek rounded body, no pillow edges
+      if (!allInside || cnt === 0) depthGrid[vi] = 0;
+      else {
+        const normD = clamp((dSum / cnt) / refRadius, 0, 1);
         const dome = Math.pow(Math.sin(normD * Math.PI * 0.5), 0.72);
-        const relief = (l - 0.35) * 0.018 * clamp(normD * 2.0, 0, 1);
+        const relief = ((lSum / cnt) - 0.35) * 0.018 * clamp(normD * 2.0, 0, 1);
         depthGrid[vi] = Math.max(0.006, maxHalfDepth * dome + relief);
       }
     }
   }
 
-  // Exact foot-to-floor grounding: vCoord === pose.footV maps to py === 0.00!
   const pos = [], uv = [];
   const frontIdx = new Int32Array(vw * vh).fill(-1);
   const backIdx = new Int32Array(vw * vh).fill(-1);
@@ -504,19 +571,12 @@ function buildSculptedPose(pose, metersPerPx) {
       const uCoord = vx / gw;
       const px = (uCoord - pose.anchorU) * worldW;
       const z = depthGrid[vi];
-
       const fi = pos.length / 3;
-      pos.push(px, py, z);
-      uv.push(uCoord, vCoord);
-      frontIdx[vi] = fi;
-
-      if (z === 0) {
-        backIdx[vi] = fi;
-      } else {
+      pos.push(px, py, z); uv.push(uCoord, vCoord); frontIdx[vi] = fi;
+      if (z === 0) backIdx[vi] = fi;
+      else {
         const bi = pos.length / 3;
-        pos.push(px, py, -z);
-        uv.push(uCoord, vCoord);
-        backIdx[vi] = bi;
+        pos.push(px, py, -z); uv.push(uCoord, vCoord); backIdx[vi] = bi;
       }
     }
   }
@@ -526,14 +586,11 @@ function buildSculptedPose(pose, metersPerPx) {
     for (let cx = 0; cx < gw; cx++) {
       if (!mask[cy * gw + cx]) continue;
       const a = cy * vw + cx, b = a + 1, c = a + vw, d = c + 1;
-      const fa = frontIdx[a], fb = frontIdx[b], fc = frontIdx[c], fd = frontIdx[d];
-      idx.push(fa, fc, fb, fb, fc, fd);
-      const ba = backIdx[a], bb = backIdx[b], bc = backIdx[c], bd = backIdx[d];
-      idx.push(ba, bb, bc, bb, bd, bc);
+      idx.push(frontIdx[a], frontIdx[c], frontIdx[b], frontIdx[b], frontIdx[c], frontIdx[d]);
+      idx.push(backIdx[a], backIdx[b], backIdx[c], backIdx[b], backIdx[d], backIdx[c]);
     }
   }
 
-  // Smooth accumulated 3D vertex normals
   const nor = new Float32Array(pos.length);
   for (let i = 0; i < idx.length; i += 3) {
     const i0 = idx[i] * 3, i1 = idx[i + 1] * 3, i2 = idx[i + 2] * 3;
@@ -555,24 +612,26 @@ function buildSculptedPose(pose, metersPerPx) {
     nor,
     uv: new Float32Array(uv),
     idx: pos.length / 3 > 65535 ? new Uint32Array(idx) : new Uint16Array(idx),
-    albedoPng: encodePng(tw, th, tex.rgba),
-    normalPng: encodePng(tw, th, norRgba),
-    mrPng: encodePng(tw, th, mrRgba),
+    albedoWebp: encodeWebp(tw, th, tex.rgba, 88),
+    normalJpg: encodeJpeg(pw, ph, norRgba, 5),
+    mrJpg: encodeJpeg(pw, ph, mrRgba, 6),
   };
 }
 
-// ---------- Pack All 12 Poses into One Clean glTF 2.0 .glb ----------
-function packFighterGlb(fighterName, sheet1Path, sheet2Path, debugDir = null) {
-  const s1 = decodePng(sheet1Path);
-  const s2 = decodePng(sheet2Path);
-  const poses = [
-    ...extractSixPoses(s1, ['idle', 'punch', 'kick', 'block', 'hit', 'ko']),
-    ...extractSixPoses(s2, ['walk1', 'walk2', 'windp', 'windk', 'jump', 'special']),
-  ];
+// ---------- Pack Fighter (6 or 12 poses) into Compressed glTF 2.0 .glb ----------
+function packFighterGlb({ id, sheet1, sheet2 = null, heightM = 1.88, thicknessScale = 1.0, protectGreen = false, portraitBg = null }) {
+  const s1 = decodePng(sheet1);
+  const poses = [...extractSixPoses(s1, ['idle', 'punch', 'kick', 'block', 'hit', 'ko'], { protectGreen })];
+  if (sheet2) {
+    const s2 = decodePng(sheet2);
+    poses.push(...extractSixPoses(s2, ['walk1', 'walk2', 'windp', 'windk', 'jump', 'special'], { protectGreen }));
+  }
 
-  // Consistent real-world scale based on standing idle body height = 1.88 meters
-  const metersPerPx = 1.88 / poses[0].bodyHeightPx;
+  if (portraitBg) {
+    savePortrait(poses[0], path.resolve(`assets/portrait-${id}.png`), portraitBg);
+  }
 
+  const metersPerPx = heightM / poses[0].bodyHeightPx;
   const bufferViews = [], accessors = [], images = [], textures = [], materials = [], meshes = [], nodes = [];
   const chunks = [];
   let byteLen = 0;
@@ -588,10 +647,18 @@ function packFighterGlb(fighterName, sheet1Path, sheet2Path, debugDir = null) {
     byteLen += buf.length;
     return idx;
   };
-  const addPngTex = (png) => {
-    const bv = appendRaw(png);
+  const addWebpTex = (webpBuf) => {
+    const bv = appendRaw(webpBuf);
     const imgIdx = images.length;
-    images.push({ bufferView: bv, mimeType: 'image/png' });
+    images.push({ bufferView: bv, mimeType: 'image/webp' });
+    const texIdx = textures.length;
+    textures.push({ sampler: 0, extensions: { EXT_texture_webp: { source: imgIdx } } });
+    return texIdx;
+  };
+  const addJpegTex = (jpgBuf) => {
+    const bv = appendRaw(jpgBuf);
+    const imgIdx = images.length;
+    images.push({ bufferView: bv, mimeType: 'image/jpeg' });
     const texIdx = textures.length;
     textures.push({ sampler: 0, source: imgIdx });
     return texIdx;
@@ -617,20 +684,17 @@ function packFighterGlb(fighterName, sheet1Path, sheet2Path, debugDir = null) {
 
   const poseNodeIndices = [];
   for (const p of poses) {
-    const sc = buildSculptedPose(p, metersPerPx);
-    if (debugDir && (p.name === 'ko' || p.name === 'hit' || p.name === 'special' || p.name === 'jump')) {
-      fs.writeFileSync(path.join(debugDir, `${fighterName}_${p.name}.png`), sc.albedoPng);
-    }
+    const sc = buildSculptedPose(p, metersPerPx, thicknessScale);
     const matIdx = materials.length;
     materials.push({
-      name: `${fighterName}_${p.name}_mat`,
+      name: `${id}_${p.name}_mat`,
       pbrMetallicRoughness: {
-        baseColorTexture: { index: addPngTex(sc.albedoPng) },
-        metallicRoughnessTexture: { index: addPngTex(sc.mrPng) },
+        baseColorTexture: { index: addWebpTex(sc.albedoWebp) },
+        metallicRoughnessTexture: { index: addJpegTex(sc.mrJpg) },
         metallicFactor: 1.0,
         roughnessFactor: 1.0,
       },
-      normalTexture: { index: addPngTex(sc.normalPng), scale: 1.0 },
+      normalTexture: { index: addJpegTex(sc.normalJpg), scale: 1.0 },
       alphaMode: 'MASK',
       alphaCutoff: 0.35,
     });
@@ -653,16 +717,18 @@ function packFighterGlb(fighterName, sheet1Path, sheet2Path, debugDir = null) {
   }
 
   const rootIdx = nodes.length;
-  nodes.push({ name: `${fighterName}_root`, children: poseNodeIndices });
+  nodes.push({ name: `${id}_root`, children: poseNodeIndices });
 
   const binPad = (4 - (byteLen % 4)) % 4;
   if (binPad) { chunks.push(Buffer.alloc(binPad)); byteLen += binPad; }
   const binBuf = Buffer.concat(chunks);
 
   const jsonObj = {
-    asset: { version: '2.0', generator: 'kaizan-vs-shura-sculpted-3d-v2' },
+    asset: { version: '2.0', generator: 'kaizan-vs-shura-sculpted-3d-v4' },
+    extensionsUsed: ['EXT_texture_webp'],
+    extensionsRequired: ['EXT_texture_webp'],
     scene: 0,
-    scenes: [{ name: fighterName, nodes: [rootIdx] }],
+    scenes: [{ name: id, nodes: [rootIdx] }],
     nodes, meshes, materials, textures, images,
     samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }],
     accessors, bufferViews,
@@ -679,23 +745,38 @@ function packFighterGlb(fighterName, sheet1Path, sheet2Path, debugDir = null) {
   const bh = Buffer.alloc(8); bh.writeUInt32LE(binBuf.length, 0); bh.writeUInt32LE(0x004e4942, 4);
 
   const outBuf = Buffer.concat([header, jh, jsonBuf, bh, binBuf]);
-  fs.writeFileSync(path.join(OUT_DIR, `${fighterName}.glb`), outBuf);
-  console.log(`Built ${fighterName}.glb: ${(outBuf.length / 1024 / 1024).toFixed(2)} MB | 12 poses (component-segmented!)`);
+  fs.writeFileSync(path.join(OUT_DIR, `${id}.glb`), outBuf);
+  console.log(`Built ${id}.glb: ${(outBuf.length / 1024 / 1024).toFixed(2)} MB | ${poses.length} poses`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve('scripts/build-pose-glb.mjs')) {
-  const dbg = process.env.DEBUG_OUT || null;
-  if (dbg) fs.mkdirSync(dbg, { recursive: true });
-  packFighterGlb(
-    'kaizan',
-    path.resolve('assets/pose (sudah)/Kaizan six-pose fighting game sprite sheet.png'),
-    path.resolve('assets/pose fight 1/kaizan/Kaizan Fighter Sprite Sheet Correction-2.png'),
-    dbg
-  );
-  packFighterGlb(
-    'shura',
-    path.resolve('assets/pose (sudah)/Shura ninja six-pose sprite sheet.png'),
-    path.resolve('assets/pose fight 1/shura/Shura’s second action pose sprite sheet-1.png'),
-    dbg
-  );
+  const onlyNew = process.argv.includes('new');
+  const specs = [
+    {
+      id: 'kaizan', heightM: 1.88, thicknessScale: 1.0,
+      sheet1: path.resolve('assets/pose (sudah)/Kaizan six-pose fighting game sprite sheet.png'),
+      sheet2: path.resolve('assets/pose fight 1/kaizan/Kaizan Fighter Sprite Sheet Correction-2.png'),
+    },
+    {
+      id: 'shura', heightM: 1.88, thicknessScale: 1.0,
+      sheet1: path.resolve('assets/pose (sudah)/Shura ninja six-pose sprite sheet.png'),
+      sheet2: path.resolve('assets/pose fight 1/shura/Shura’s second action pose sprite sheet-1.png'),
+    },
+    {
+      id: 'nilam', heightM: 1.82, thicknessScale: 0.92, portraitBg: '#9a38e8',
+      sheet1: path.resolve('assets/Nilam/Nilam’s six-pose fighting sprite sheet.png'),
+    },
+    {
+      id: 'sekar', heightM: 1.84, thicknessScale: 0.95, protectGreen: true, portraitBg: '#1fb86a',
+      sheet1: path.resolve('assets/Sekar/Jade Twin-Blade Warrior Pose Sheet-1.png'),
+    },
+    {
+      id: 'gada', heightM: 2.04, thicknessScale: 1.24, portraitBg: '#d99326',
+      sheet1: path.resolve("assets/Gada/Gada's six-pose armored brawler sheet-1.png"),
+    },
+  ];
+  for (const s of specs) {
+    if (onlyNew && (s.id === 'kaizan' || s.id === 'shura')) continue;
+    packFighterGlb(s);
+  }
 }

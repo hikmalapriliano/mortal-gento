@@ -11,7 +11,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { decodePng, encodePng } from './build-pose-glb.mjs';
+import { decodePng, encodeJpeg } from './build-pose-glb.mjs';
 
 const SRC_ARENA = path.resolve('assets/arena (sudah)/Rainy Moonlit Temple Courtyard.png');
 const OUT_GLB = path.resolve('assets/models/arena.glb');
@@ -45,37 +45,51 @@ function sampleBilinear(img, u, v) {
   return out;
 }
 
-// Build Normal + Wet Roughness/Metallic PNGs from an RGBA albedo texture
+// Downsample helper for compact normal & roughness maps
+function halfRgba(src, w, h) {
+  const hw = w >> 1, hh = h >> 1;
+  const dst = new Uint8Array(hw * hh * 4);
+  for (let y = 0; y < hh; y++) {
+    for (let x = 0; x < hw; x++) {
+      const i00 = ((y * 2) * w + (x * 2)) * 4;
+      const i10 = i00 + 4, i01 = i00 + w * 4, i11 = i01 + 4;
+      const o = (y * hw + x) * 4;
+      for (let c = 0; c < 4; c++) dst[o + c] = (src[i00 + c] + src[i10 + c] + src[i01 + c] + src[i11 + c]) >> 2;
+    }
+  }
+  return { w: hw, h: hh, rgba: dst };
+}
+
+// Build JPEG Albedo (full-res q=3) + half-res JPEG Normal & Wet Roughness/Metallic maps!
 function buildPbrMaps(w, h, rgba, { nStrength = 1.8, wetFloor = false } = {}) {
   const lum = new Float32Array(w * h);
-  const mr = new Uint8Array(w * h * 4);
   for (let i = 0; i < w * h; i++) {
-    const r = rgba[i * 4] / 255, g = rgba[i * 4 + 1] / 255, b = rgba[i * 4 + 2] / 255;
+    lum[i] = (0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]) / 255;
+  }
+  const half = halfRgba(rgba, w, h);
+  const hw = half.w, hh = half.h;
+  const hLum = new Float32Array(hw * hh);
+  const mr = new Uint8Array(hw * hh * 4);
+  for (let i = 0; i < hw * hh; i++) {
+    const r = half.rgba[i * 4] / 255, g = half.rgba[i * 4 + 1] / 255, b = half.rgba[i * 4 + 2] / 255;
     const l = 0.299 * r + 0.587 * g + 0.114 * b;
-    lum[i] = l;
-    let rough, metal;
-    if (wetFloor) {
-      // Bright orange/blue reflections & dark wet mortar = glossy water; textured stone = slightly rougher
-      rough = clamp(0.34 - l * 0.24, 0.08, 0.42);
-      metal = clamp(0.14 + l * 0.18, 0.10, 0.34);
-    } else {
-      rough = clamp(0.76 - l * 0.32, 0.28, 0.88);
-      metal = 0.08;
-    }
+    hLum[i] = l;
+    const rough = wetFloor ? clamp(0.34 - l * 0.24, 0.08, 0.42) : clamp(0.76 - l * 0.32, 0.28, 0.88);
+    const metal = wetFloor ? clamp(0.14 + l * 0.18, 0.10, 0.34) : 0.08;
     mr[i * 4] = 255;
     mr[i * 4 + 1] = Math.round(rough * 255);
     mr[i * 4 + 2] = Math.round(metal * 255);
     mr[i * 4 + 3] = 255;
   }
-  const nor = new Uint8Array(w * h * 4);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const xm = Math.max(0, x - 1), xp = Math.min(w - 1, x + 1);
-      const ym = Math.max(0, y - 1), yp = Math.min(h - 1, y + 1);
-      const dx = (lum[y * w + xp] - lum[y * w + xm]) * nStrength;
-      const dy = (lum[yp * w + x] - lum[ym * w + x]) * nStrength;
+  const nor = new Uint8Array(hw * hh * 4);
+  for (let y = 0; y < hh; y++) {
+    for (let x = 0; x < hw; x++) {
+      const xm = Math.max(0, x - 1), xp = Math.min(hw - 1, x + 1);
+      const ym = Math.max(0, y - 1), yp = Math.min(hh - 1, y + 1);
+      const dx = (hLum[y * hw + xp] - hLum[y * hw + xm]) * nStrength;
+      const dy = (hLum[yp * hw + x] - hLum[ym * hw + x]) * nStrength;
       const inv = 1 / (Math.hypot(-dx, dy, 1) || 1);
-      const o = (y * w + x) * 4;
+      const o = (y * hw + x) * 4;
       nor[o] = clamp(Math.round(((-dx * inv) * 0.5 + 0.5) * 255), 0, 255);
       nor[o + 1] = clamp(Math.round(((dy * inv) * 0.5 + 0.5) * 255), 0, 255);
       nor[o + 2] = clamp(Math.round((inv * 0.5 + 0.5) * 255), 0, 255);
@@ -84,9 +98,9 @@ function buildPbrMaps(w, h, rgba, { nStrength = 1.8, wetFloor = false } = {}) {
   }
   return {
     lum,
-    albedoPng: encodePng(w, h, rgba),
-    normalPng: encodePng(w, h, nor),
-    mrPng: encodePng(w, h, mr),
+    albedoJpg: encodeJpeg(w, h, rgba, 3),
+    normalJpg: encodeJpeg(hw, hh, nor, 5),
+    mrJpg: encodeJpeg(hw, hh, mr, 6),
   };
 }
 
@@ -279,10 +293,10 @@ const appendRaw = (buf, target) => {
   byteLen += buf.length;
   return idx;
 };
-const addTex = (png) => {
-  const bv = appendRaw(png);
+const addTex = (jpg) => {
+  const bv = appendRaw(jpg);
   const imgIdx = images.length;
-  images.push({ bufferView: bv, mimeType: 'image/png' });
+  images.push({ bufferView: bv, mimeType: 'image/jpeg' });
   const tIdx = textures.length;
   textures.push({ sampler: 0, source: imgIdx });
   return tIdx;
@@ -311,12 +325,12 @@ materials.push({
   name: 'WetCobbleFloor',
   pbrMetallicRoughness: {
     baseColorFactor: [1, 1, 1, 0.78],
-    baseColorTexture: { index: addTex(floorMaps.albedoPng) },
-    metallicRoughnessTexture: { index: addTex(floorMaps.mrPng) },
+    baseColorTexture: { index: addTex(floorMaps.albedoJpg) },
+    metallicRoughnessTexture: { index: addTex(floorMaps.mrJpg) },
     metallicFactor: 1.0,
     roughnessFactor: 1.0,
   },
-  normalTexture: { index: addTex(floorMaps.normalPng), scale: 1.1 },
+  normalTexture: { index: addTex(floorMaps.normalJpg), scale: 1.1 },
   alphaMode: 'BLEND',
 });
 
@@ -324,12 +338,12 @@ materials.push({
 materials.push({
   name: 'TempleArchitecture3D',
   pbrMetallicRoughness: {
-    baseColorTexture: { index: addTex(wallMaps.albedoPng) },
-    metallicRoughnessTexture: { index: addTex(wallMaps.mrPng) },
+    baseColorTexture: { index: addTex(wallMaps.albedoJpg) },
+    metallicRoughnessTexture: { index: addTex(wallMaps.mrJpg) },
     metallicFactor: 1.0,
     roughnessFactor: 1.0,
   },
-  normalTexture: { index: addTex(wallMaps.normalPng), scale: 0.9 },
+  normalTexture: { index: addTex(wallMaps.normalJpg), scale: 0.9 },
   emissiveTexture: { index: 3 },
   emissiveFactor: [0.58, 0.58, 0.62],
 });
