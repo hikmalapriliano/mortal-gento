@@ -250,12 +250,26 @@ const lanPill = document.getElementById('lan-pill');
 
 // ===== Multiplayer State (WebRTC PeerJS P2P + optional Local WiFi WebSocket) =====
 const PEER_PREFIX = 'mortal-gento-kvs-';
+const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
+];
 const net = {
   ws: null,
   peer: null,
   conn: null,
   transport: null,   // 'peer' | 'ws' | null
   available: false,  // true when local lan-server.mjs is running
+  connecting: false,
+  joinedDone: false,
+  sessionId: 0,      // monotonic guard so stale Peer/Conn events NEVER kill retry attempts!
+  pingTimer: null,
+  helloTimer: null,
+  lastPongAt: 0,
+  pingMs: 0,
   role: null,        // 'host' (P1) | 'guest' (P2) | null
   roomCode: null,
   lanUrl: '',
@@ -269,19 +283,26 @@ const net = {
   interp: null,
   guestSky: null,
 };
-const isLanHost = () => net.role === 'host';
-const isLanGuest = () => net.role === 'guest';
-const isLanActive = () => net.role === 'host' || net.role === 'guest';
-function netSend(obj) {
+const isLanHost = () => net.joinedDone && net.role === 'host';
+const isLanGuest = () => net.joinedDone && net.role === 'guest';
+const isLanActive = () => net.joinedDone && (net.role === 'host' || net.role === 'guest');
+const isLocalHostEnv = () => {
+  const h = location.hostname;
+  return h === 'localhost' || h === '127.0.0.1' || /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h);
+};
+function netSend(obj, droppable = false) {
   if (net.transport === 'peer') {
-    if (net.conn && net.conn.open) {
-      try { net.conn.send(obj); } catch {}
-    }
-    return;
+    const c = net.conn;
+    if (!c || !c.open) return false;
+    // Prevent WebRTC DataChannel buffer buildup / browser freeze on 30Hz state snapshots
+    if (droppable && c.dataChannel && c.dataChannel.bufferedAmount > 32768) return false;
+    try { c.send(obj); return true; } catch { return false; }
   }
   if (net.ws && net.ws.readyState === WebSocket.OPEN) {
     net.ws.send(JSON.stringify(obj));
+    return true;
   }
+  return false;
 }
 function netEmitEv(k, args) {
   if (isLanHost() && (mode === 'fight' || mode === 'vs')) {
@@ -1476,7 +1497,8 @@ function syncRosterVisualUI() {
 
   // Sync LAN Select Header Pill & Start/Ready CTA
   if (isLanActive()) {
-    lanPill.textContent = `WiFi ${net.roomCode} | ${isLanHost() ? 'Anda: P1 (Host)' : 'Anda: P2 (Guest)'}`;
+    const pingTxt = net.pingMs > 0 ? ` (${net.pingMs}ms)` : '';
+    lanPill.textContent = `Room ${net.roomCode}${pingTxt} | ${isLanHost() ? 'Anda: P1' : 'Anda: P2'}`;
     lanPill.classList.add('show');
     selRandBtn.textContent = 'Acak Karakter';
     if (isLanHost()) {
@@ -2280,7 +2302,7 @@ function netSendSnapshot() {
       matchStats[0].maxCombo, matchStats[0].hits, matchStats[0].parries, matchStats[0].specials,
       matchStats[1].maxCombo, matchStats[1].hits, matchStats[1].parries, matchStats[1].specials,
     ],
-  });
+  }, true);
 }
 
 function unpackFighter(F, arr, isP1) {
@@ -2744,52 +2766,160 @@ function makeShareRoomUrl(code) {
   return `${base}?room=${code}`;
 }
 
-function destroyPeer() {
-  if (net.conn) {
-    try { net.conn.close(); } catch {}
-    net.conn = null;
-  }
-  if (net.peer) {
-    try { net.peer.destroy(); } catch {}
-    net.peer = null;
-  }
-  if (net.transport === 'peer') net.transport = null;
+function clearPeerTimers() {
+  if (net.pingTimer) { clearInterval(net.pingTimer); net.pingTimer = null; }
+  if (net.helloTimer) { clearInterval(net.helloTimer); net.helloTimer = null; }
 }
 
-function bindPeerConn(conn, asHost) {
+function destroyPeer() {
+  clearPeerTimers();
+  net.connecting = false;
+  const oldConn = net.conn;
+  const oldPeer = net.peer;
+  net.conn = null;
+  net.peer = null;
+  if (net.transport === 'peer') net.transport = null;
+  if (oldConn) {
+    try { oldConn.removeAllListeners?.(); oldConn.close(); } catch {}
+  }
+  if (oldPeer) {
+    try { oldPeer.removeAllListeners?.(); oldPeer.destroy(); } catch {}
+  }
+}
+
+function startPeerHeartbeat(conn, sid, asHost) {
+  clearPeerTimers();
+  net.lastPongAt = Date.now();
+  net.pingTimer = setInterval(() => {
+    if (sid !== net.sessionId || net.conn !== conn) { clearPeerTimers(); return; }
+    if (!conn.open) return;
+    if (Date.now() - net.lastPongAt > 10000) {
+      handlePeerDrop(sid, asHost ? 'Koneksi Player 2 tidak merespons (timeout).' : 'Koneksi Host terputus (timeout).');
+      return;
+    }
+    try { conn.send({ type: 'ping', t: Date.now() }); } catch {}
+  }, 2500);
+}
+
+function handlePeerDrop(sid, reason) {
+  if (sid !== net.sessionId) return;
+  const wasActive = isLanActive() || lanWaitingBox.classList.contains('open') || net.connecting;
+  if (!wasActive) return;
+  resetLanState();
+  applyGameMode(false, false);
+  if (mode !== 'menu') returnToMenu();
+  openLanModal();
+  showLanJoinErr(reason);
+}
+
+function bindPeerConn(conn, asHost, sid) {
+  // Cleanly close any stale previous connection on Host before binding the new Guest
+  if (net.conn && net.conn !== conn) {
+    try { net.conn.removeAllListeners?.(); net.conn.close(); } catch {}
+  }
   net.conn = conn;
   net.transport = 'peer';
+  let hostSentJoin = false;
+
+  const completeHostHandshake = (guestChar = 'shura') => {
+    if (sid !== net.sessionId || net.conn !== conn) return;
+    const payload = { type: 'joined', code: net.roomCode, hostChar: selectedIds[0], guestChar };
+    const sendJoined = () => {
+      if (sid !== net.sessionId || net.conn !== conn) return;
+      try { conn.send({ ...payload, role: 'guest' }); } catch {}
+    };
+    if (conn.open) sendJoined();
+    else conn.once('open', sendJoined);
+    if (!hostSentJoin) {
+      hostSentJoin = true;
+      startPeerHeartbeat(conn, sid, true);
+      handleLanMessage({ ...payload, role: 'host' });
+    }
+  };
+
+  conn.on('open', () => {
+    if (sid !== net.sessionId || net.conn !== conn) return;
+    net.lastPongAt = Date.now();
+    if (asHost) {
+      // Proactive welcome ensures Guest never hangs even if hello raced ahead of conn.open!
+      try { conn.send({ type: 'welcome', code: net.roomCode, hostChar: selectedIds[0] }); } catch {}
+      startPeerHeartbeat(conn, sid, true);
+    }
+  });
+
+  // Monitor raw WebRTC ICE state so failed NAT traversal reports immediately instead of freezing
+  const watchIce = () => {
+    const pc = conn.peerConnection;
+    if (!pc || pc._kvsWatched) return;
+    pc._kvsWatched = true;
+    pc.addEventListener('iceconnectionstatechange', () => {
+      if (sid !== net.sessionId || net.conn !== conn) return;
+      const st = pc.iceConnectionState;
+      if (!net.joinedDone && !asHost) {
+        if (st === 'checking') lanStatusMsg.textContent = '2/3 Menembus jalur WebRTC (ICE)...';
+        else if (st === 'connected' || st === 'completed') lanStatusMsg.textContent = '3/3 Terhubung! Sinkronisasi karakter...';
+      }
+      if (st === 'failed') {
+        handlePeerDrop(sid, 'Koneksi WebRTC diblokir firewall/NAT jaringan. Coba ganti ke WiFi yang sama atau jaringan seluler lain.');
+      }
+    });
+  };
+  watchIce();
+  setTimeout(watchIce, 250);
+
   conn.on('data', (raw) => {
+    if (sid !== net.sessionId || net.conn !== conn) return;
+    net.lastPongAt = Date.now();
     let msg = raw;
     if (typeof raw === 'string') {
       try { msg = JSON.parse(raw); } catch { return; }
     }
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'ping') {
+      try { conn.send({ type: 'pong', t: msg.t }); } catch {}
+      return;
+    }
+    if (msg.type === 'pong') {
+      net.pingMs = Math.max(1, Math.min(999, Math.round((Date.now() - (msg.t || Date.now())) / 2)));
+      if (isLanActive() && mode === 'select') {
+        lanPill.textContent = `Room ${net.roomCode} (${net.pingMs}ms) | ${isLanHost() ? 'Anda: P1' : 'Anda: P2'}`;
+      }
+      return;
+    }
     if (asHost && msg.type === 'hello') {
-      const payload = { type: 'joined', code: net.roomCode, hostChar: selectedIds[0], guestChar: msg.charId || 'shura' };
-      netSend({ ...payload, role: 'guest' });
-      handleLanMessage({ ...payload, role: 'host' });
+      completeHostHandshake(msg.charId || 'shura');
+      return;
+    }
+    if (!asHost && msg.type === 'welcome' && !net.joinedDone) {
+      // Host is ready; reply immediately with hello
+      try { conn.send({ type: 'hello', charId: selectedIds[1] }); } catch {}
       return;
     }
     handleLanMessage(msg);
   });
+
   conn.on('close', () => {
-    if (!isLanActive() && !lanWaitingBox.classList.contains('open')) return;
-    const reason = asHost ? 'Player 2 terputus.' : 'Host menutup room.';
-    resetLanState();
-    applyGameMode(false, false);
-    if (mode !== 'menu') returnToMenu();
-    openLanModal();
-    showLanJoinErr(reason);
+    if (sid !== net.sessionId || net.conn !== conn) return;
+    handlePeerDrop(sid, asHost ? 'Player 2 keluar atau terputus.' : 'Host menutup room.');
   });
   conn.on('error', () => {
-    showLanJoinErr('Koneksi WebRTC bermasalah. Coba buat atau gabung room lagi.');
+    if (sid !== net.sessionId || net.conn !== conn) return;
+    handlePeerDrop(sid, 'Koneksi WebRTC bermasalah. Silakan coba lagi.');
   });
 }
 
 function ensurePeerLib() {
   if (window.Peer) return Promise.resolve(window.Peer);
   return new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[src*="peerjs"]');
+    if (existing) {
+      const deadline = Date.now() + 8000;
+      const poll = setInterval(() => {
+        if (window.Peer) { clearInterval(poll); resolve(window.Peer); }
+        else if (Date.now() > deadline) { clearInterval(poll); reject(new Error('Timeout memuat PeerJS. Periksa koneksi internet.')); }
+      }, 120);
+      return;
+    }
     const s = document.createElement('script');
     s.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
     s.onload = () => (window.Peer ? resolve(window.Peer) : reject(new Error('PeerJS tidak termuat')));
@@ -2800,23 +2930,44 @@ function ensurePeerLib() {
 
 async function createPeerRoom(attempt = 0) {
   showLanJoinErr('');
+  net.sessionId++;
+  const sid = net.sessionId;
   destroyPeer();
+  net.connecting = true;
+  net.joinedDone = false;
   lanCreateBtn.disabled = true;
+  lanCreateBtn.textContent = 'Membuat Room...';
   lanStatusBox.className = 'lan-box';
   lanStatusTitle.textContent = 'MEMBUAT ROOM WEBRTC...';
-  lanStatusMsg.textContent = 'Menghubungkan ke server signaling PeerJS...';
+  lanStatusMsg.textContent = '1/2 Menghubungi server signaling PeerJS...';
   try {
     const PeerCtor = await ensurePeerLib();
+    if (sid !== net.sessionId) return;
     const code = String(1000 + Math.floor(Math.random() * 9000));
     const peer = new PeerCtor(PEER_PREFIX + code, {
-      config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:global.stun.twilio.com:3478' }] },
+      debug: 0,
+      pingInterval: 5000,
+      config: { iceServers: ICE_SERVERS },
     });
     net.peer = peer;
     net.transport = 'peer';
     net.roomCode = code;
     net.role = 'host';
+
+    const openTimeout = setTimeout(() => {
+      if (sid !== net.sessionId || !net.connecting) return;
+      resetLanState();
+      lanStatusBox.className = 'lan-box err';
+      lanStatusTitle.textContent = 'SERVER SIGNALING TIMEOUT';
+      lanStatusMsg.textContent = 'Server PeerJS lambat merespons. Klik Buat Room P2P lagi.';
+    }, 10000);
+
     peer.on('open', () => {
+      if (sid !== net.sessionId || net.peer !== peer) return;
+      clearTimeout(openTimeout);
+      net.connecting = false;
       lanCreateBtn.disabled = false;
+      lanCreateBtn.textContent = 'Buat Room P2P (Host P1)';
       const shareUrl = makeShareRoomUrl(code);
       net.lanUrl = shareUrl;
       lanStatusTitle.textContent = 'ROOM P2P AKTIF (WEBRTC)';
@@ -2829,29 +2980,46 @@ async function createPeerRoom(attempt = 0) {
       lanLobbyControls.style.display = 'none';
       lanWaitingBox.classList.add('open');
     });
+
+    // Keep Host's signaling registration alive while waiting so P2 can still join after 30s+!
+    peer.on('disconnected', () => {
+      if (sid !== net.sessionId || net.peer !== peer || peer.destroyed) return;
+      if (!net.joinedDone) {
+        try { peer.reconnect(); } catch {}
+      }
+    });
+
     peer.on('connection', (conn) => {
-      if (net.conn && net.conn.open) {
-        conn.on('open', () => conn.send({ type: 'err', message: `Room ${code} sudah penuh (2 pemain).` }));
-        setTimeout(() => conn.close(), 300);
+      if (sid !== net.sessionId || net.peer !== peer) { try { conn.close(); } catch {} return; }
+      // Only reject if an ACTIVE fight guest is genuinely alive; always allow reconnect in lobby/select!
+      const activeGuestAlive = mode === 'fight' && net.conn && net.conn.open && net.joinedDone && (Date.now() - net.lastPongAt < 7000);
+      if (activeGuestAlive) {
+        conn.on('open', () => {
+          try { conn.send({ type: 'err', message: `Room ${code} sedang bertanding (2 pemain aktif).` }); } catch {}
+          setTimeout(() => { try { conn.close(); } catch {} }, 350);
+        });
         return;
       }
-      bindPeerConn(conn, true);
+      net.joinedDone = false;
+      bindPeerConn(conn, true, sid);
     });
+
     peer.on('error', (err) => {
-      lanCreateBtn.disabled = false;
+      if (sid !== net.sessionId || net.peer !== peer) return;
+      clearTimeout(openTimeout);
       if (err?.type === 'unavailable-id' && attempt < 4) {
         createPeerRoom(attempt + 1);
         return;
       }
-      destroyPeer();
-      net.role = null;
-      net.roomCode = null;
+      if (net.joinedDone && err?.type === 'disconnected') return; // dataChannel stays alive even if signaling drops mid-match
+      resetLanState();
       lanStatusBox.className = 'lan-box err';
       lanStatusTitle.textContent = 'GAGAL MEMBUAT ROOM P2P';
-      lanStatusMsg.textContent = `Error WebRTC: ${err?.message || err?.type || 'tidak diketahui'}.`;
+      lanStatusMsg.textContent = `Error WebRTC: ${err?.message || err?.type || 'tidak diketahui'}. Silakan coba lagi.`;
     });
   } catch (err) {
-    lanCreateBtn.disabled = false;
+    if (sid !== net.sessionId) return;
+    resetLanState();
     lanStatusBox.className = 'lan-box err';
     lanStatusTitle.textContent = 'TIDAK BISA MEMUAT WEBRTC';
     lanStatusMsg.textContent = err.message || 'Gagal terhubung ke PeerJS.';
@@ -2860,66 +3028,105 @@ async function createPeerRoom(attempt = 0) {
 
 async function joinPeerRoom(code) {
   showLanJoinErr('');
+  net.sessionId++;
+  const sid = net.sessionId;
   destroyPeer();
-  lanJoinBtn.disabled = true;
+  net.connecting = true;
+  net.joinedDone = false;
+  lanJoinBtn.textContent = 'Batal';
+  lanJoinBtn.disabled = false;
+  lanCreateBtn.disabled = true;
   lanStatusBox.className = 'lan-box';
-  lanStatusTitle.textContent = 'MENGHUBUNGKAN KE ROOM...';
-  lanStatusMsg.textContent = `Mencari Room P2P ${code} melalui WebRTC...`;
+  lanStatusTitle.textContent = `MENGHUBUNGKAN KE ROOM ${code}...`;
+  lanStatusMsg.textContent = '1/3 Menghubungi server signaling PeerJS...';
+
   try {
     const PeerCtor = await ensurePeerLib();
+    if (sid !== net.sessionId) return;
     const peer = new PeerCtor({
-      config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:global.stun.twilio.com:3478' }] },
+      debug: 0,
+      pingInterval: 5000,
+      config: { iceServers: ICE_SERVERS },
     });
     net.peer = peer;
     net.transport = 'peer';
-    let settled = false;
+
+    const failJoin = (msg) => {
+      if (sid !== net.sessionId) return;
+      clearTimeout(timeout);
+      resetLanState();
+      lanStatusBox.className = 'lan-box err';
+      lanStatusTitle.textContent = 'GAGAL BERGABUNG KE ROOM';
+      lanStatusMsg.textContent = msg;
+      showLanJoinErr(msg);
+    };
+
     const timeout = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      lanJoinBtn.disabled = false;
-      destroyPeer();
-      showLanJoinErr(`Room ${code} tidak merespons. Pastikan Host masih menunggu.`);
-    }, 11000);
+      if (sid !== net.sessionId || net.joinedDone) return;
+      failJoin(`Room ${code} tidak merespons (timeout). Pastikan Host sudah buka room dan klik Gabung lagi.`);
+    }, 12000);
 
     peer.on('open', () => {
-      const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
-      bindPeerConn(conn, false);
-      conn.on('open', () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        lanJoinBtn.disabled = false;
+      if (sid !== net.sessionId || net.peer !== peer) return;
+      lanStatusMsg.textContent = `2/3 Menemukan Room ${code}, membuka jalur WebRTC...`;
+      // serialization:'json' avoids PeerJS binarypack freezes on mobile/Chrome!
+      const conn = peer.connect(PEER_PREFIX + code, { reliable: true, serialization: 'json' });
+      bindPeerConn(conn, false, sid);
+
+      const startHelloLoop = () => {
+        if (sid !== net.sessionId || net.conn !== conn || net.joinedDone) return;
+        lanStatusMsg.textContent = '3/3 Jalur terbuka! Menunggu konfirmasi Host...';
         net.role = 'guest';
         net.roomCode = code;
-        conn.send({ type: 'hello', charId: selectedIds[1] });
-      });
+        startPeerHeartbeat(conn, sid, false);
+        let tries = 0;
+        const sendHello = () => {
+          if (sid !== net.sessionId || net.conn !== conn || net.joinedDone) {
+            clearInterval(net.helloTimer); net.helloTimer = null; return;
+          }
+          if (!conn.open) return;
+          try { conn.send({ type: 'hello', charId: selectedIds[1] }); } catch {}
+          if (++tries >= 8) {
+            clearInterval(net.helloTimer); net.helloTimer = null;
+          }
+        };
+        sendHello();
+        net.helloTimer = setInterval(sendHello, 600);
+      };
+
+      if (conn.open) startHelloLoop();
+      else conn.once('open', startHelloLoop);
     });
+
     peer.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      lanJoinBtn.disabled = false;
-      destroyPeer();
-      showLanJoinErr(
-        err?.type === 'peer-unavailable'
-          ? `Room ${code} tidak ditemukan. Periksa kembali kode 4 digit dari Host.`
-          : `Gagal bergabung: ${err?.message || err?.type || 'error koneksi'}.`
-      );
+      if (sid !== net.sessionId || net.peer !== peer) return;
+      if (net.joinedDone && err?.type === 'disconnected') return;
+      const msg = err?.type === 'peer-unavailable'
+        ? `Room ${code} tidak ditemukan. Periksa kode 4 digit atau minta Host buat room baru.`
+        : `Gagal bergabung (${err?.type || 'koneksi'}): coba klik Gabung lagi.`;
+      failJoin(msg);
     });
   } catch (err) {
-    lanJoinBtn.disabled = false;
+    if (sid !== net.sessionId) return;
+    resetLanState();
     showLanJoinErr(err.message || 'Gagal memuat PeerJS.');
   }
 }
 
 async function probeLanServer() {
+  // Never clobber an active join/host status message!
+  if (net.connecting || lanWaitingBox.classList.contains('open') || isLanActive()) return;
   lanStatusBox.className = 'lan-box';
   lanStatusTitle.textContent = 'ONLINE P2P (WEBRTC) SIAP';
   lanStatusMsg.textContent = 'Buat room untuk dapat kode 4 digit, lalu bagikan link ke teman (langsung jalan tanpa .bat).';
-  lanUrlRow.style.display = lanWaitingBox.classList.contains('open') ? 'flex' : 'none';
-  lanLobbyControls.style.display = lanWaitingBox.classList.contains('open') ? 'none' : 'flex';
+  lanUrlRow.style.display = 'none';
+  lanLobbyControls.style.display = 'flex';
   lanRoomsBox.style.display = 'none';
   showLanJoinErr('');
+  if (!isLocalHostEnv()) {
+    net.available = false;
+    return;
+  }
   try {
     const res = await fetch('/api/lan-info', { cache: 'no-store' });
     if (!res.ok) throw new Error('no-lan-api');
@@ -2936,24 +3143,39 @@ async function probeLanServer() {
   }
 }
 
-function openLanModal() {
+function clearRoomQueryParam() {
+  if (new URLSearchParams(location.search).has('room')) {
+    try { history.replaceState(null, '', location.pathname); } catch {}
+  }
+}
+
+function openLanModal(autoJoinCode = '') {
   lanModal.classList.add('open');
+  if (autoJoinCode && /^\d{4}$/.test(autoJoinCode)) {
+    lanCodeInput.value = autoJoinCode;
+    joinPeerRoom(autoJoinCode);
+    return;
+  }
   probeLanServer();
 }
 
 function closeLanModal() {
-  if (lanWaitingBox.classList.contains('open')) {
-    if (net.transport === 'peer') destroyPeer();
-    else netSend({ type: 'leave' });
-    lanWaitingBox.classList.remove('open');
-    net.roomCode = null;
-    net.role = null;
+  if (lanWaitingBox.classList.contains('open') || net.connecting) {
+    if (net.transport === 'ws') netSend({ type: 'leave' });
+    resetLanState();
   }
+  clearRoomQueryParam();
   lanModal.classList.remove('open');
   if (!isLanActive()) applyGameMode(is2P, false);
 }
 
 function joinLanRoom(code, forceWs = false) {
+  if (net.connecting) {
+    // Clicking "Batal" while connecting cleanly aborts so user can immediately retry!
+    resetLanState();
+    probeLanServer();
+    return;
+  }
   const clean = String(code || '').replace(/\D/g, '').slice(0, 4);
   if (clean.length !== 4) {
     showLanJoinErr('Masukkan 4 digit kode room yang benar.');
@@ -2961,6 +3183,8 @@ function joinLanRoom(code, forceWs = false) {
   }
   showLanJoinErr('');
   if (forceWs && net.available) {
+    net.sessionId++;
+    destroyPeer();
     net.transport = 'ws';
     ensureLanWs();
     const sendJoin = () => netSend({ type: 'join', code: clean, charId: selectedIds[1] });
@@ -2972,23 +3196,31 @@ function joinLanRoom(code, forceWs = false) {
 }
 
 function resetLanState() {
+  net.sessionId++;
   destroyPeer();
   net.role = null;
   net.roomCode = null;
+  net.joinedDone = false;
+  net.connecting = false;
   net.guestReady = false;
+  net.pingMs = 0;
   net.remoteKeys = { a: false, d: false, w: false, s: false };
   net.remoteGuard = false;
   net.interp = null;
   net.guestSky = null;
   lanCreateBtn.disabled = false;
+  lanCreateBtn.textContent = 'Buat Room P2P (Host P1)';
   lanJoinBtn.disabled = false;
+  lanJoinBtn.textContent = 'Gabung';
   lanWaitingBox.classList.remove('open');
+  lanUrlRow.style.display = 'none';
   lanLobbyControls.style.display = 'flex';
 }
 
 function disconnectLan(notify = true) {
   if (notify && net.transport === 'ws' && net.ws && net.ws.readyState === WebSocket.OPEN) netSend({ type: 'leave' });
   resetLanState();
+  clearRoomQueryParam();
   applyGameMode(false, false);
 }
 
@@ -3004,16 +3236,31 @@ async function handleLanMessage(msg) {
     lanLobbyControls.style.display = 'none';
     lanWaitingBox.classList.add('open');
   } else if (t === 'err') {
+    resetLanState();
     showLanJoinErr(msg.message || 'Gagal bergabung ke room.');
   } else if (t === 'joined') {
+    if (net.joinedDone && net.roomCode === msg.code) return; // idempotent guard!
+    if (net.helloTimer) { clearInterval(net.helloTimer); net.helloTimer = null; }
+    net.connecting = false;
+    net.joinedDone = true;
     net.role = msg.role;
     net.roomCode = msg.code;
     net.guestReady = false;
+    lanJoinBtn.textContent = 'Gabung';
+    lanJoinBtn.disabled = false;
+    lanCreateBtn.disabled = false;
+    lanCreateBtn.textContent = 'Buat Room P2P (Host P1)';
+    clearRoomQueryParam();
     lanModal.classList.remove('open');
     lanWaitingBox.classList.remove('open');
     applyGameMode(true, true);
     selectedIds = [msg.hostChar || 'kaizan', msg.guestChar || 'shura'];
-    await Promise.all([ensureFighterGlb(selectedIds[0]), ensureFighterGlb(selectedIds[1])]);
+    try {
+      await Promise.all([ensureFighterGlb(selectedIds[0]), ensureFighterGlb(selectedIds[1])]);
+    } catch (err) {
+      console.error('Gagal memuat model karakter saat gabung:', err);
+      selectedIds = ['kaizan', 'shura'];
+    }
     spawnFighterRig(0, selectedIds[0]);
     spawnFighterRig(1, selectedIds[1]);
     P = createFighterState(595, activeRigs[0], selectedIds[0], true);
@@ -3463,6 +3710,14 @@ camBtn.addEventListener('click', (e) => { e.currentTarget.blur(); audioInit(); t
 sndBtn.addEventListener('click', (e) => { e.currentTarget.blur(); audioInit(); toggleMute(); });
 helpBtn.addEventListener('click', () => { audioInit(); sfx('click'); const open = howEl.classList.toggle('open'); helpBtn.setAttribute('aria-expanded', String(open)); });
 document.addEventListener('visibilitychange', () => { if (AC) document.hidden ? AC.suspend() : AC.resume(); });
+addEventListener('pagehide', () => {
+  if (net.transport === 'peer' && net.conn && net.conn.open) {
+    try { net.conn.send({ type: 'peer_left', reason: 'Lawan menutup atau memuat ulang halaman.' }); } catch {}
+  } else if (net.transport === 'ws' && net.ws && net.ws.readyState === WebSocket.OPEN) {
+    netSend({ type: 'leave' });
+  }
+  destroyPeer();
+});
 addEventListener('resize', () => {
   const pr = Math.min(window.devicePixelRatio, 1.5);
   camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
@@ -3511,11 +3766,10 @@ loadInitialAssets()
     bolt = 90;
     overlay.classList.add('hidden');
     requestAnimationFrame(loop);
-    // Auto-open multiplayer modal with code pre-filled when opened via ?room=1234 share link
+    // Auto-join directly when opened via ?room=1234 share link!
     const roomParam = new URLSearchParams(location.search).get('room');
     if (roomParam && /^\d{4}$/.test(roomParam)) {
-      lanCodeInput.value = roomParam;
-      openLanModal();
+      openLanModal(roomParam);
     }
   })
   .catch((err) => {
